@@ -517,6 +517,21 @@ socket in `/tmp/hypr/` (Hyprland puts it in `$XDG_RUNTIME_DIR/hypr/`) —
 without the symlink the workspaces/window modules silently get NO data.
 `exec-once = ln -sfn $XDG_RUNTIME_DIR/hypr /tmp/hypr` in hyprland.conf.
 
+### Memory rows + vLLM row (Dec 1 2026, user)
+Scripts PRIVATE in `~/git/private/waybar/` (symlinked into `~/.config/waybar/`); only their CSS is here
+(`#custom-spark1mem` … `#custom-nasmem`, `#custom-vllm`: same `padding: 0 8px` as the device rows).
+- **One memory row right below each device row** (`memrow.py HOST`, 5 s): what holds how much RESIDENT RAM
+  (cgroup `anon + shmem`; swapped-out pages do not count, user) plus GPU memory (`nvidia-smi -q -x` per
+  process), per container / service / program, biggest first. GB10 GPU memory is in no cgroup or RSS counter,
+  so it is added. Dim pseudo-entries `kernel`, `zswap`, `reserve` (what MemAvailable holds back), `other`
+  make the row add up to MemTotal − MemAvailable, the MEM bar's figure. Full method + numbers:
+  `~/claude-notes/hyprland-desktop.md` 2026-12-01.
+- **vLLM row** below spark-2's memory row (`vllm.py`, 2 s): running/waiting, KV bar, preemptions in 60 min,
+  enc/dec tok/s, all from ONE Prometheus query; enc = computed prompt tokens, which matches vLLM's own
+  "Avg prompt throughput" log line.
+- Both print red "no data · last ok N s ago" on any failure, never old numbers.
+- **Row capacity at 13px = ~228 chars** (9.4 physical px/char measured with grim, Dec 1); keep rows ≤ ~210.
+
 ### Cursor invisible wall on rotated Dells (fixed Jul 13)
 NVIDIA hw cursor plane rejects positions on transformed+fractional-scale
 outputs → mouse hits invisible walls (stuck at x=3888 mid-Dell; absolute

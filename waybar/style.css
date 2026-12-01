@@ -75,7 +75,9 @@ window#waybar {
    (322) — note 11px and 12px nearly tie because hinting snaps the advance.
    Since Aug 13 2026 the NAS is split across two bars (nas = system, nas2 =
    bcachefs/storage), ~130 chars each, so BOTH fit at the global 13px and the
-   override is gone. Re-add one here only if a row passes ~290 chars. */
+   override is gone. Re-add one here only if a row passes the 13px capacity:
+   measured Dec 1 2026 from a grim capture, 13px = 9.4 physical px/char (block
+   glyphs ~10), so a row holds ~228 chars, NOT the ~290 once estimated here. */
 #custom-nas2 {
     padding: 0 8px;
     margin-right: 12px;
@@ -159,4 +161,15 @@ window#waybar.meta {
    GTK labels have no gap of their own. */
 #custom-pgwal {
     margin-left: 16px;
+}
+
+/* Memory rows, one below each device row (memrow.py): what holds how much resident RAM and GPU memory,
+   biggest first. vLLM row below spark-2's memory row (vllm.py). Same padding as the device rows so the
+   columns line up. Failure text is already red markup; bold makes a dead row stand out. */
+#custom-spark1mem, #custom-spark2mem, #custom-spark3mem, #custom-nasmem, #custom-vllm {
+    padding: 0 8px;
+}
+#custom-spark1mem.critical, #custom-spark2mem.critical, #custom-spark3mem.critical, #custom-nasmem.critical,
+#custom-vllm.critical {
+    font-weight: bold;
 }
