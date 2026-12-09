@@ -531,6 +531,8 @@ Scripts PRIVATE in `~/git/private/waybar/` (symlinked into `~/.config/waybar/`);
   "Avg prompt throughput" log line.
 - Both print red "no data · last ok N s ago" on any failure, never old numbers.
 - **Row capacity at 13px = ~228 chars** (9.4 physical px/char measured with grim, Dec 1); keep rows ≤ ~210.
+- **Fixed-column fields: `label value unit` one space apart, padding AFTER the unit** (user, Dec 9; `vllm.py`
+  `cell()`). Right-aligned values sat closer to the next label than their own (`preempt/60m   0  enc`).
 
 ### Cursor invisible wall on rotated Dells (fixed Jul 13)
 NVIDIA hw cursor plane rejects positions on transformed+fractional-scale
