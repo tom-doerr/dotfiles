@@ -1,0 +1,17 @@
+[Unit]
+Description=Wallpaper: day/night blend + randomized brightness/blue/saturation, one Postgres row a minute
+# [claude 2026-12-10] replaces wallpaper-switcher.timer/.service (wallpaper-gradient.py). Wants=, not Requires=:
+# with lingering the user manager starts at boot, long before Hyprland, and the daemon itself waits until swww answers.
+Wants=swww-daemon.service
+After=swww-daemon.service
+
+[Service]
+Type=simple
+ExecStart=%h/git/dotfiles/scripts/wallpaper daemon
+Restart=on-failure
+RestartSec=30
+Nice=10
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target

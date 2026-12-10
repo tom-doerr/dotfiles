@@ -115,7 +115,7 @@ Add local semantic search alongside existing ripgrep/fzf flows using a persisten
   `transform = 1` = top edge physically on the RIGHT. `transform = 3` = top
   on the LEFT (first Dell's original orientation before its 180° flip).
 - Identify which panel is which: `swww clear FF0000 --outputs Unknown-4`
-  (then restore via `systemctl --user start wallpaper-switcher.service`).
+  (the wallpaper daemon notices within a minute and sets the image again).
 - All three Dells: `bitdepth = 10` (XBGR2101010 at full 120Hz, DSC
   handles the bandwidth; tested on FCZKPF4 first, then extended Jul 13).
 - HDR test on FCZKPF4 (Jul 13): `cm = hdr` + `sdr_max_luminance = 200`
@@ -273,26 +273,43 @@ No audio (wf-recorder records audio only with `-a`). Needs `sudo apt install wf-
   MIN_FREE_GB,LOOP_MAX_SECONDS,LOOP_MIN_SECONDS}` (MIN_SECONDS repeats the cycle), and
   `SCREENREC_WF_RECORDER`.
 
-### Wallpaper: day/night blend + `wallpaper-brightness` CLI (Oct 25 2026)
-`scripts/wallpaper-gradient.py` (run by `wallpaper-switcher.timer`, every minute in the fade hours)
-blends a day and a night image into `~/Pictures/wallpaper-current.png` and hands it to `swww`.
-Fade: day until 22:00, → night by 00:00, night until 06:00, → day by 07:00.
-**Brightness = `wallpaper-brightness` (Oct 25 2026, user; `scripts/`, symlinked into `~/.local/bin`):**
-no arg prints the level, `1.5` sets it, `+0.2`/`-0.2` step, `reset` = 1.0 = the untouched originals
-`~/Pictures/anime-girl.png` / `wallpaper-night.png`. Range 0.25-4.0 (outside = error, not clamped).
-Level in `~/.local/state/wallpaper/brightness` (missing = 1.0). Each source is rendered ONCE per level
-into `~/.cache/wallpaper/<stem>@<level>.png` (~7 s, other levels pruned), then the CLI starts
-`wallpaper-switcher.service` so the change fades in at once. The switcher asks
-`wallpaper-brightness --sources` each tick (re-renders a missing cache copy, so a wiped `~/.cache` heals).
-**History:** from Oct 3 to Oct 25 2026 the switcher hardcoded the brightened copies
-`~/Pictures/anime-girl-bright.png` / `wallpaper-night-bright.png` (user: "much brighter"; mean luma
-51 → ~115). On Oct 25 the user asked for the originals back plus a CLI; level 2.22 (= gamma 0.45)
-reproduces those copies pixel-for-pixel (verified: max diff 0), so they are now redundant.
-Curve = gamma 1/level (<1 darkens), averaged 50/50 between a hue-preserving luma-ratio curve
-(Rec.709 luma) and a per-channel curve: per-channel alone washed the neon out, luma-ratio alone
-pushed everything to saturated blue.
-Never brighten inside the switcher: it already costs 5-8 s CPU per tick; a cached copy costs nothing.
-Swapping the image with `swww img` alone does not stick: the next tick overwrites it.
+### Wallpaper: randomized experiment, one Postgres row a minute (Dec 10 2026)
+**`scripts/wallpaper`** (symlinked into `~/.local/bin` as `wallpaper` and `wallpaper-brightness`), run as
+**`wallpaper.service`** (user unit, `WantedBy=default.target`; it waits itself until `swww query` answers,
+because with lingering the user manager starts long before Hyprland). It replaced `wallpaper-switcher.timer` +
+`wallpaper-gradient.py` (removed). User (Dec 10): vary brightness, blue and saturation at the same time on
+several timescales, on top of a day/night shift whose timing is randomized; log to Postgres, not JSON; draw at
+run time (not a pre-generated schedule) so the settings can be adjusted; feed nootropics' bayes graph.
+- **Image** = the day image (`~/Pictures/anime-girl.png`, blue) blended into the night image
+  (`wallpaper-night.png` = the SAME picture with channels rotated B,R,G, red) by `night` 0..1. Evening fade
+  2 h from 22:00 + a random offset U(-90, +90) min (one draw per evening); morning fade 06:00-07:00 fixed.
+  Then in linear light (x^2.2) the blue/red gains and the chroma factor, then the Oct-2026 gamma curve.
+  Sources are centre-cropped to the Dells' 9:16 first (1260x2240: swww's crop is then a no-op, 3x less work).
+  Output `$XDG_RUNTIME_DIR/wallpaper-current.png` (tmpfs). ~2 s per render on a loaded spark-1, only when a
+  knob moved (~250/day), so ~9 CPU-min/day (the old switcher: 5-8 s every minute of the fade hours).
+- **Knobs** (log2 units) = base + three parts amp x z, z ~ U(-1, 1) drawn when the part's block starts (20 min,
+  3 h, 2 days; every boundary = 05:00 local + k x length): `brightness` (gamma level, 1.0 = 0), `blue` (blue/red
+  gain ratio, + = bluer), `saturation` (chroma factor). Amps 0.2 / 0.25 / 0.2 per part (Dec 10).
+- **Postgres `life_analytics` (spark-1 local, peer auth), schema `wallpaper`:** `settings` (jsonb, every change
+  is a new row with a note), `draws` (dim, scale, block_start, z; the first caller inserts, everyone reads
+  it back), `minutes` (one row a minute: knobs, `parts` jsonb, `night`, the shown image's means in linear
+  light `lum`/`red`/`green`/`blue_light`/`chroma`, `screen_on` = not locked and a monitor's DPMS on, `locked`
+  = `pidof swaylock`). A minute without a row = the daemon was down. `wallpaper init-db` creates it.
+- **CLI:** `wallpaper` = status (knobs, each part and when its block ends, tonight's fade, rows in 24 h);
+  `wallpaper brightness [LEVEL|+0.2|-0.2|reset]` (= `wallpaper-brightness`, base level, 0.25-4.0);
+  `wallpaper set amp.blue.3h 0.3` / `base.saturation 0.2` / `block_min.20m 30` / `fade.jitter_min 60`
+  (unknown keys refused). Both write a settings row and SIGUSR1 the daemon (applied at once).
+- **A monitor black after a hotplug fixes itself within a minute:** each tick checks `swww query` and
+  re-applies if any output does not show the image. Logs: `journalctl --user -u wallpaper`.
+- **nootropics reads the minutes** (`bayes_graph/ha_export.py` → the environment snapshot) as covariates
+  of the ratings, heart rate, HRV and sleep onset: nootropics `scripts/analysis/bayes_graph` README "Screen wallpaper".
+**Oct 25 - Dec 10 2026:** `wallpaper-brightness` rendered cached full-size copies per level and the timer
+script blended them; level 2.22 reproduced the Oct 3 bright copies pixel-for-pixel.
+Oct 3 - Oct 25 the switcher hardcoded those copies (`~/Pictures/*-bright.png`, user: "much brighter"; mean luma
+51 → ~115; now redundant). Brightness curve = gamma 1/level (<1 darkens), averaged 50/50 between a hue-preserving
+luma-ratio curve (Rec.709 luma) and a per-channel curve: per-channel alone washed the neon out, luma-ratio alone
+pushed everything to saturated blue. Swapping the image with `swww img` alone does not stick: the next render
+overwrites it. `~/Pictures/wallpaper-current.png` is the old switcher's last output (stale).
 
 ### Notifications: swaync (not mako)
 Use swaync (SwayNotificationCenter), not mako. Both were enabled causing DBus conflicts.
@@ -1031,8 +1048,8 @@ hyprmeta itself lives in `~/git/hyprmeta` (public, own README/CLAUDE.md). What l
   `WantedBy=graphical-session.target` starts NOTHING at boot. The unit was installed Sep 23 and
   only ever started by hand; the first reboots (Sep 30, Oct 1) left F13 / Super+Space dead:
   the binds existed but `hyprctl globalshortcuts` printed `none`. waybar and hypridle work
-  because they have the same exec-once; swww-daemon only because `wallpaper-switcher.service`
-  Requires it. **swaync has the same problem (inactive after a reboot, D-Bus-activatable only).**
+  because they have the same exec-once; swww-daemon only because `wallpaper.service`
+  Wants it (Dec 10 2026; before: `wallpaper-switcher.service` Required it). **swaync has the same problem (inactive after a reboot, D-Bus-activatable only).**
   Any new session daemon needs an exec-once line, or the target itself must be started.
 - **Glass**: `layerrule { name = wofi-glass; match:namespace = ^(wofi|hyprmeta)$; blur =
   true; ignore_alpha = 0.1; no_anim = true }` — the client pane alpha (0.22) must stay ABOVE

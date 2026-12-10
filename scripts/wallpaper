@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""The wallpaper: a day/night blend plus three randomly varied dimensions, logged to Postgres once a minute.
+
+  wallpaper                                       status (today's fade, each dimension's parts, the screen)
+  wallpaper brightness [LEVEL|+STEP|-STEP|reset]  the brightness base (1.0 = the original images)
+  wallpaper set KEY VALUE                         a setting, e.g. `amp.blue.3h 0.3` or `base.saturation 0.2`
+  wallpaper daemon                                the loop (wallpaper.service)
+  wallpaper init-db                               the schema in life_analytics + the first settings
+
+Each dimension = its base + three random parts, amp x z with z ~ U(-1, 1) drawn when the part's block starts
+(blocks of 20 min, 3 h and 2 days, aligned at 05:00 local):
+  brightness  log2 of the gamma level (gamma 1/level; 1.0 = the original, 2.22 = the Oct 2026 bright copies)
+  blue        log2 of the blue/red gain ratio, on top of the day/night blend (+ = bluer)
+  saturation  log2 of the chroma factor
+The evening fade (day -> night image over 2 h) starts at 22:00 + a random offset (U(-90, +90) min, one draw per
+evening); the morning fade 06:00-07:00 is fixed.  Every minute writes a row to life_analytics.wallpaper.minutes:
+the knobs, the shown image's measured light and whether the screen was on (not locked, a monitor's DPMS on).
+nootropics' bayes graph reads those rows (bayes_graph/ha_export.py).  Settings changes are kept as rows too.
+"""
+
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+
+import psycopg2
+
+HOME = os.path.expanduser("~")
+DAY_IMAGE = f"{HOME}/Pictures/anime-girl.png"
+NIGHT_IMAGE = f"{HOME}/Pictures/wallpaper-night.png"
+OUT = f"{os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')}/wallpaper-current.png"
+SWWW = f"{HOME}/.local/bin/swww"
+DSN = "dbname=life_analytics"
+DIMS = ("brightness", "blue", "saturation")
+ANCHOR = datetime(2026, 1, 1, 5, 0)          # local wall clock: every block boundary is 05:00 + k x its length
+ASPECT = 2160 / 3840                         # the portrait Dells; a centre crop to it makes swww's crop a no-op
+LUMA = (0.2126, 0.7152, 0.0722)
+SETTINGS = {
+    "base": {d: 0.0 for d in DIMS},
+    "amp": {"brightness": {"20m": 0.2, "3h": 0.2, "2d": 0.2},
+            "blue": {"20m": 0.25, "3h": 0.25, "2d": 0.25},
+            "saturation": {"20m": 0.2, "3h": 0.2, "2d": 0.2}},
+    "block_min": {"20m": 20, "3h": 180, "2d": 2880},
+    "fade": {"start_min": 1320, "minutes": 120, "jitter_min": 90},
+}
+SCHEMA = """
+CREATE SCHEMA IF NOT EXISTS wallpaper;
+CREATE TABLE IF NOT EXISTS wallpaper.settings (
+    id serial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), settings jsonb NOT NULL, note text);
+CREATE TABLE IF NOT EXISTS wallpaper.draws (
+    dim text NOT NULL, scale text NOT NULL, block_start timestamptz NOT NULL, block_end timestamptz NOT NULL,
+    z double precision NOT NULL, drawn_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (dim, scale, block_start));
+CREATE TABLE IF NOT EXISTS wallpaper.minutes (
+    at timestamptz PRIMARY KEY, settings_id int NOT NULL REFERENCES wallpaper.settings,
+    night real NOT NULL, brightness real NOT NULL, blue real NOT NULL, saturation real NOT NULL, parts jsonb NOT NULL,
+    lum real NOT NULL, red real NOT NULL, green real NOT NULL, blue_light real NOT NULL, chroma real NOT NULL,
+    screen_on boolean NOT NULL, locked boolean NOT NULL);
+COMMENT ON TABLE wallpaper.minutes IS 'One row a minute from ~/git/dotfiles/scripts/wallpaper: knobs (log2 units), '
+    'night = day->night blend 0..1, lum/red/green/blue_light/chroma = means of the shown image in linear light 0..1.';
+"""
+
+
+def connect():
+    conn = psycopg2.connect(DSN)
+    conn.autocommit = True
+    return conn
+
+
+def settings(conn):
+    """The newest settings row -> (id, settings)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, settings FROM wallpaper.settings ORDER BY id DESC LIMIT 1")
+        row = cur.fetchone()
+    if row is None:
+        raise RuntimeError("no wallpaper settings: run `wallpaper init-db`")
+    return row
+
+
+def draw(conn, dim, scale, start, end):
+    """z ~ U(-1, 1) for this block, drawn once (the first caller inserts it, everyone reads the stored one)."""
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO wallpaper.draws (dim, scale, block_start, block_end, z) VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT DO NOTHING", (dim, scale, start.astimezone(), end.astimezone(), random.uniform(-1, 1)))
+        cur.execute("SELECT z FROM wallpaper.draws WHERE dim = %s AND scale = %s AND block_start = %s",
+                    (dim, scale, start.astimezone()))
+        return cur.fetchone()[0]
+
+
+def block(now, minutes):
+    """The [start, end) local block of `minutes` holding `now` (naive local)."""
+    i = int((now - ANCHOR).total_seconds() // 60) // minutes
+    start = ANCHOR + timedelta(minutes=i * minutes)
+    return start, start + timedelta(minutes=minutes)
+
+
+def knobs(conn, s, now):
+    """{dim: base + sum of amp x z} and {dim: {scale: (z, block end)}} at `now` (naive local)."""
+    values, parts = {}, {}
+    for d in DIMS:
+        parts[d] = {}
+        for scale in s["amp"][d]:
+            start, end = block(now, s["block_min"][scale])
+            parts[d][scale] = (draw(conn, d, scale, start, end), end)
+        values[d] = s["base"][d] + sum(s["amp"][d][k] * z for k, (z, _) in parts[d].items())
+    return values, parts
+
+
+def fade_start(conn, s, day):
+    """The evening fade's start on `day`: start_min after midnight + jitter_min x z (z drawn once per evening)."""
+    noon = datetime.combine(day, datetime.min.time()) + timedelta(hours=12)
+    z = draw(conn, "fade", "evening", noon, noon + timedelta(days=1))
+    return datetime.combine(day, datetime.min.time()) + timedelta(minutes=s["fade"]["start_min"] + s["fade"]["jitter_min"] * z)
+
+
+def night(conn, s, now):
+    """0 = the day image, 1 = the night image: the evening fade (jittered) and the morning fade 06:00-07:00."""
+    h = now.hour + now.minute / 60
+    if 6 <= h < 7:
+        return 7 - h
+    day = now.date() if h >= 7 else now.date() - timedelta(days=1)
+    f = (now - fade_start(conn, s, day)) / timedelta(minutes=s["fade"]["minutes"])
+    return min(max(f, 0.0), 1.0)
+
+
+def load(path):
+    """An image as float32 sRGB 0..1, centre-cropped to the monitors' aspect ratio."""
+    import numpy as np
+    from PIL import Image
+    img = Image.open(path).convert("RGB")
+    w = round(img.height * ASPECT)
+    x0 = (img.width - w) // 2
+    return np.asarray(img.crop((x0, 0, x0 + w, img.height)), dtype=np.float32) / 255.0
+
+
+def gamma_curve(rgb, level):
+    """Gamma 1/level, half per channel and half a hue-preserving luma ratio (the Oct 2026 bright-copy curve)."""
+    import numpy as np
+    g = 1.0 / level
+    luma = rgb @ np.array(LUMA, dtype=np.float32)
+    ratio = np.where(luma > 0, luma ** g / np.maximum(luma, 1e-6), 1.0)
+    return (rgb ** g + np.clip(rgb * ratio[..., None], 0.0, 1.0)) * 0.5
+
+
+def render(day, night_img, f, k):
+    """The blend at night fraction f, then in linear light the blue/red gains and the chroma factor, then the
+    brightness curve; returns sRGB 0..1."""
+    import numpy as np
+    luma = np.array(LUMA, dtype=np.float32)
+    lin = (day * (1 - f) + night_img * f) ** 2.2
+    gains = np.array([2 ** (-k["blue"] / 2), 1.0, 2 ** (k["blue"] / 2)], dtype=np.float32)
+    lin = lin * (gains / (luma @ gains))                     # a grey keeps its luminance
+    y = (lin @ luma)[..., None]
+    lin = np.clip(y + 2 ** k["saturation"] * (lin - y), 0.0, 1.0)
+    return gamma_curve(lin ** (1 / 2.2), 2 ** k["brightness"])
+
+
+def measure(rgb):
+    """Means of the image in linear light: luminance, red, green, blue, chroma (max - min channel)."""
+    import numpy as np
+    lin = rgb[::4, ::4] ** 2.2
+    m = lin.reshape(-1, 3).mean(0)
+    return dict(lum=float(np.array(LUMA) @ m), red=float(m[0]), green=float(m[1]), blue_light=float(m[2]),
+                chroma=float((lin.max(-1) - lin.min(-1)).mean()))
+
+
+def show(rgb):
+    import numpy as np
+    from PIL import Image
+    tmp = OUT + ".tmp.png"
+    Image.fromarray((rgb * 255.0 + 0.5).astype(np.uint8)).save(tmp, compress_level=1)
+    os.replace(tmp, OUT)
+    subprocess.run([SWWW, "img", OUT, "--resize", "crop", "--transition-type", "fade", "--transition-duration", "2"],
+                   check=True)
+
+
+def shown():
+    """Whether every output shows OUT (a hotplugged monitor comes up black until it is set again)."""
+    lines = subprocess.run([SWWW, "query"], capture_output=True, text=True, check=True).stdout.strip().splitlines()
+    return bool(lines) and all(line.endswith(f"image: {OUT}") for line in lines)
+
+
+def hyprctl(*args):
+    sig = max(os.scandir(f"{os.environ['XDG_RUNTIME_DIR']}/hypr"), key=lambda e: e.stat().st_mtime).name
+    env = dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE=sig)
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True, check=True, env=env).stdout
+
+
+def screen():
+    """(screen_on, locked): on = not locked and some monitor's DPMS on."""
+    locked = subprocess.run(["pidof", "swaylock"], capture_output=True).returncode == 0
+    dpms = any(m["dpmsStatus"] for m in json.loads(hyprctl("monitors", "-j")))
+    return dpms and not locked, locked
+
+
+def tick(conn, state):
+    """One minute: render + show when the knobs moved (or an output lost the image), then the minute's row."""
+    now = datetime.now()
+    sid, s = settings(conn)
+    f = night(conn, s, now)
+    values, parts = knobs(conn, s, now)
+    key = (round(f, 3),) + tuple(round(values[d], 3) for d in DIMS)
+    if key != state.get("key") or not shown():
+        rgb = render(state["day"], state["night"], f, values)
+        show(rgb)
+        state.update(key=key, light=measure(rgb))
+    on, locked = screen()
+    row = dict(at=now.replace(second=0, microsecond=0).astimezone(), settings_id=sid, night=f, **values,
+               parts=json.dumps({d: {k: z for k, (z, _) in p.items()} for d, p in parts.items()}),
+               **state["light"], screen_on=on, locked=locked)
+    cols = ", ".join(row)
+    with conn.cursor() as cur:
+        cur.execute(f"INSERT INTO wallpaper.minutes ({cols}) VALUES ({', '.join(f'%({c})s' for c in row)}) "
+                    f"ON CONFLICT (at) DO UPDATE SET ({cols}) = ({', '.join(f'EXCLUDED.{c}' for c in row)})", row)
+
+
+def daemon():
+    while subprocess.run([SWWW, "query"], capture_output=True).returncode != 0:     # boot: Hyprland not up yet
+        time.sleep(5)
+    conn = connect()
+    state = dict(day=load(DAY_IMAGE), night=load(NIGHT_IMAGE))
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})        # `wallpaper set` wakes us at once
+    while True:
+        tick(conn, state)
+        signal.sigtimedwait({signal.SIGUSR1}, 60 - time.time() % 60)
+
+
+def change(conn, path, value, note):
+    """A new settings row with one value changed; the daemon applies it at once."""
+    _, s = settings(conn)
+    *head, last = path
+    node = s
+    for k in head:
+        node = node.get(k) if isinstance(node, dict) else None
+    if not isinstance(node, dict) or last not in node or isinstance(node[last], dict):
+        raise SystemExit(f"no setting {'.'.join(path)}")
+    node[last] = value
+    if path[0] == "amp" and value < 0:
+        raise SystemExit("an amplitude must be >= 0")
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO wallpaper.settings (settings, note) VALUES (%s, %s)", (json.dumps(s), note))
+    subprocess.run(["systemctl", "--user", "kill", "-s", "USR1", "wallpaper.service"], check=True)
+
+
+def status(conn):
+    now = datetime.now()
+    _, s = settings(conn)
+    values, parts = knobs(conn, s, now)
+    day = now.date() if now.hour >= 7 else now.date() - timedelta(days=1)
+    start = fade_start(conn, s, day)
+    offset = (start - datetime.combine(day, datetime.min.time())) / timedelta(minutes=1) - s["fade"]["start_min"]
+    on, locked = screen()
+    print(f"{now:%Y-%m-%d %H:%M}  screen {'on' if on else 'off'}{' (locked)' if locked else ''}  "
+          f"night {night(conn, s, now):.2f}  evening fade from {start:%H:%M} ({offset:+.0f} min)")
+    for d in DIMS:
+        p = "  ".join(f"{k} {s['amp'][d][k] * z:+.2f} to {end:%a %H:%M}"
+                      for k, (z, end) in sorted(parts[d].items(), key=lambda kv: s["block_min"][kv[0]]))
+        print(f"  {d:<10} {values[d]:+.2f} = base {s['base'][d]:+.2f}  {p}")
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*), count(*) FILTER (WHERE screen_on), min(at) FROM wallpaper.minutes "
+                    "WHERE at > now() - interval '24 hours'")
+        n, n_on, first = cur.fetchone()
+    print(f"  last 24 h: {n} minute rows ({n_on} with the screen on), first {first:%Y-%m-%d %H:%M}" if n else
+          "  last 24 h: no minute rows (is wallpaper.service running?)")
+
+
+def brightness(conn, arg):
+    import math
+    _, s = settings(conn)
+    current = 2 ** s["base"]["brightness"]
+    if arg is None:
+        print(f"{current:.2f}")
+        return
+    level = 1.0 if arg == "reset" else current + float(arg) if arg[0] in "+-" else float(arg)
+    if not 0.25 <= level <= 4.0:
+        raise SystemExit(f"level {level:.2f} is outside 0.25..4.0")
+    print(f"wallpaper brightness base {current:.2f} -> {level:.2f}")
+    change(conn, ["base", "brightness"], math.log2(level), f"brightness {level:.2f}")
+
+
+def init_db(conn):
+    with conn.cursor() as cur:
+        cur.execute(SCHEMA)
+        cur.execute("SELECT count(*) FROM wallpaper.settings")
+        if cur.fetchone()[0] == 0:
+            cur.execute("INSERT INTO wallpaper.settings (settings, note) VALUES (%s, 'initial')", (json.dumps(SETTINGS),))
+    print("wallpaper schema ready in life_analytics")
+
+
+def main():
+    args = sys.argv[1:]
+    if os.path.basename(sys.argv[0]) == "wallpaper-brightness":    # the Oct 2026 command name
+        args = ["brightness"] + args
+    cmd = args[0] if args else "status"
+    if cmd in ("-h", "--help"):
+        print(__doc__)
+        return
+    if cmd == "daemon":
+        return daemon()
+    conn = connect()
+    if cmd == "status":
+        status(conn)
+    elif cmd == "brightness" and len(args) <= 2:
+        brightness(conn, args[1] if len(args) == 2 else None)
+    elif cmd == "set" and len(args) == 3:
+        path, value = args[1].split("."), float(args[2])
+        if path[0] == "block_min" and (value != int(value) or value < 1):
+            raise SystemExit("a block length is a whole number of minutes >= 1")
+        change(conn, path, int(value) if path[0] == "block_min" else value, f"set {args[1]} {args[2]}")
+    elif cmd == "init-db":
+        init_db(conn)
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
