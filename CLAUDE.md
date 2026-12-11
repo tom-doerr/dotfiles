@@ -1,5 +1,8 @@
 # Claude Configuration Notes - Dotfiles
 
+**Claude Code settings moved out 2026-12-11:** `~/.claude/settings.json` now links to the private repo
+(`~/git/private/claude/settings.json`); do not add it back here.
+
 ## MOVED OUT 2026-09-22: host-specific NAS / tailnet / firewall config
 
 This repo is **public**. Host-specific infrastructure config no longer lives
