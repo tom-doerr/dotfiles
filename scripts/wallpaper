@@ -4,11 +4,14 @@
   wallpaper                                       status (today's fade, each dimension's parts, the screen)
   wallpaper brightness [LEVEL|+STEP|-STEP|reset]  the brightness base (1.0 = the original images)
   wallpaper set KEY VALUE                         a setting, e.g. `amp.blue.3h 0.3` or `base.saturation 0.2`
+  wallpaper set-range SCALE LO HI                 a part's leg lengths in minutes, e.g. `set-range 3h 60 360`
   wallpaper daemon                                the loop (wallpaper.service)
   wallpaper init-db                               the schema in life_analytics + the first settings
 
-Each dimension = its base + three random parts, amp x z with z ~ U(-1, 1) drawn when the part's block starts
-(blocks of 20 min, 3 h and 2 days, aligned at 05:00 local):
+Each dimension = its base + three random parts (20m, 3h, 2d), each amp x a path that glides linearly from one
+target z ~ U(-1, 1) to the next; every leg's length is drawn log-uniform from the part's range (fade_min: 10-60 min,
+1-6 h, 1-3 days), separately for each dimension and part, so the dimensions drift independently and continuously
+(stepped 20 min/3 h/2 day blocks until Dec 12 2026):
   brightness  log2 of the gamma level (gamma 1/level; 1.0 = the original, 2.22 = the Oct 2026 bright copies)
   blue        log2 of the blue/red gain ratio, on top of the day/night blend (+ = bluer)
   saturation  log2 of the chroma factor
@@ -19,6 +22,7 @@ nootropics' bayes graph reads those rows (bayes_graph/ha_export.py).  Settings c
 """
 
 import json
+import math
 import os
 import random
 import signal
@@ -29,6 +33,8 @@ from datetime import datetime, timedelta
 
 import psycopg2
 
+os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")   # spark-1 is fragmented: with huge pages a render takes 8-17 s, not 1
+
 HOME = os.path.expanduser("~")
 DAY_IMAGE = f"{HOME}/Pictures/anime-girl.png"
 NIGHT_IMAGE = f"{HOME}/Pictures/wallpaper-night.png"
@@ -36,7 +42,6 @@ OUT = f"{os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')}/wallpaper-current.
 SWWW = f"{HOME}/.local/bin/swww"
 DSN = "dbname=life_analytics"
 DIMS = ("brightness", "blue", "saturation")
-ANCHOR = datetime(2026, 1, 1, 5, 0)          # local wall clock: every block boundary is 05:00 + k x its length
 ASPECT = 2160 / 3840                         # the portrait Dells; a centre crop to it makes swww's crop a no-op
 LUMA = (0.2126, 0.7152, 0.0722)
 SETTINGS = {
@@ -44,7 +49,7 @@ SETTINGS = {
     "amp": {"brightness": {"20m": 0.2, "3h": 0.2, "2d": 0.2},
             "blue": {"20m": 0.25, "3h": 0.25, "2d": 0.25},
             "saturation": {"20m": 0.2, "3h": 0.2, "2d": 0.2}},
-    "block_min": {"20m": 20, "3h": 180, "2d": 2880},
+    "fade_min": {"20m": [10, 60], "3h": [60, 360], "2d": [1440, 4320]},
     "fade": {"start_min": 1320, "minutes": 120, "jitter_min": 90},
 }
 SCHEMA = """
@@ -54,6 +59,9 @@ CREATE TABLE IF NOT EXISTS wallpaper.settings (
 CREATE TABLE IF NOT EXISTS wallpaper.draws (
     dim text NOT NULL, scale text NOT NULL, block_start timestamptz NOT NULL, block_end timestamptz NOT NULL,
     z double precision NOT NULL, drawn_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (dim, scale, block_start));
+ALTER TABLE wallpaper.draws ADD COLUMN IF NOT EXISTS z_from double precision;
+COMMENT ON COLUMN wallpaper.draws.z_from IS 'A part''s leg glides linearly from z_from (the previous leg''s z) at '
+    'block_start to z at block_end; NULL = a stepped block (before 2026-12-12) or the evening fade''s draw.';
 CREATE TABLE IF NOT EXISTS wallpaper.minutes (
     at timestamptz PRIMARY KEY, settings_id int NOT NULL REFERENCES wallpaper.settings,
     night real NOT NULL, brightness real NOT NULL, blue real NOT NULL, saturation real NOT NULL, parts jsonb NOT NULL,
@@ -90,22 +98,37 @@ def draw(conn, dim, scale, start, end):
         return cur.fetchone()[0]
 
 
-def block(now, minutes):
-    """The [start, end) local block of `minutes` holding `now` (naive local)."""
-    i = int((now - ANCHOR).total_seconds() // 60) // minutes
-    start = ANCHOR + timedelta(minutes=i * minutes)
-    return start, start + timedelta(minutes=minutes)
+def leg(conn, s, dim, scale, now):
+    """The part's leg holding `now` (naive local) -> (start, end, z_from, z).  A finished leg is followed by a new one
+    from its end (or from now, after a gap longer than the new leg) to a fresh target; concurrent callers insert the
+    same start, so the first one wins and everyone reads the stored leg."""
+    with conn.cursor() as cur:
+        while True:
+            cur.execute("SELECT block_start, block_end, z_from, z FROM wallpaper.draws WHERE dim = %s AND scale = %s "
+                        "ORDER BY block_start DESC LIMIT 1", (dim, scale))
+            row = cur.fetchone()
+            if row is not None:
+                start, end = (t.astimezone().replace(tzinfo=None) for t in row[:2])
+                if end > now:
+                    return start, end, row[3] if row[2] is None else row[2], row[3]   # a stepped block holds its z
+            lo, hi = s["fade_min"][scale]
+            minutes = math.exp(random.uniform(math.log(lo), math.log(hi)))
+            start = now if row is None or now - end > timedelta(minutes=minutes) else end
+            cur.execute("INSERT INTO wallpaper.draws (dim, scale, block_start, block_end, z_from, z) "
+                        "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                        (dim, scale, start.astimezone(), (start + timedelta(minutes=minutes)).astimezone(),
+                         0.0 if row is None else row[3], random.uniform(-1, 1)))
 
 
 def knobs(conn, s, now):
-    """{dim: base + sum of amp x z} and {dim: {scale: (z, block end)}} at `now` (naive local)."""
+    """{dim: base + sum of amp x the parts' current z} and {dim: {scale: (z now, target z, leg end)}} at `now`."""
     values, parts = {}, {}
     for d in DIMS:
         parts[d] = {}
         for scale in s["amp"][d]:
-            start, end = block(now, s["block_min"][scale])
-            parts[d][scale] = (draw(conn, d, scale, start, end), end)
-        values[d] = s["base"][d] + sum(s["amp"][d][k] * z for k, (z, _) in parts[d].items())
+            start, end, z0, z1 = leg(conn, s, d, scale, now)
+            parts[d][scale] = (z0 + (z1 - z0) * ((now - start) / (end - start)), z1, end)
+        values[d] = s["base"][d] + sum(s["amp"][d][k] * p[0] for k, p in parts[d].items())
     return values, parts
 
 
@@ -209,7 +232,7 @@ def tick(conn, state):
         state.update(key=key, light=measure(rgb))
     on, locked = screen()
     row = dict(at=now.replace(second=0, microsecond=0).astimezone(), settings_id=sid, night=f, **values,
-               parts=json.dumps({d: {k: z for k, (z, _) in p.items()} for d, p in parts.items()}),
+               parts=json.dumps({d: {k: v[0] for k, v in p.items()} for d, p in parts.items()}),
                **state["light"], screen_on=on, locked=locked)
     cols = ", ".join(row)
     with conn.cursor() as cur:
@@ -256,8 +279,8 @@ def status(conn):
     print(f"{now:%Y-%m-%d %H:%M}  screen {'on' if on else 'off'}{' (locked)' if locked else ''}  "
           f"night {night(conn, s, now):.2f}  evening fade from {start:%H:%M} ({offset:+.0f} min)")
     for d in DIMS:
-        p = "  ".join(f"{k} {s['amp'][d][k] * z:+.2f} to {end:%a %H:%M}"
-                      for k, (z, end) in sorted(parts[d].items(), key=lambda kv: s["block_min"][kv[0]]))
+        p = "  ".join(f"{k} {s['amp'][d][k] * z:+.2f}>{s['amp'][d][k] * z1:+.2f} {end:%a %H:%M}"
+                      for k, (z, z1, end) in sorted(parts[d].items(), key=lambda kv: s["fade_min"][kv[0]]))
         print(f"  {d:<10} {values[d]:+.2f} = base {s['base'][d]:+.2f}  {p}")
     with conn.cursor() as cur:
         cur.execute("SELECT count(*), count(*) FILTER (WHERE screen_on), min(at) FROM wallpaper.minutes "
@@ -307,9 +330,14 @@ def main():
         brightness(conn, args[1] if len(args) == 2 else None)
     elif cmd == "set" and len(args) == 3:
         path, value = args[1].split("."), float(args[2])
-        if path[0] == "block_min" and (value != int(value) or value < 1):
-            raise SystemExit("a block length is a whole number of minutes >= 1")
-        change(conn, path, int(value) if path[0] == "block_min" else value, f"set {args[1]} {args[2]}")
+        if path[0] == "fade_min":
+            raise SystemExit("a leg range is a pair: `wallpaper set-range SCALE LO HI` (minutes)")
+        change(conn, path, value, f"set {args[1]} {args[2]}")
+    elif cmd == "set-range" and len(args) == 4:
+        lo, hi = float(args[2]), float(args[3])
+        if not 1 <= lo <= hi:
+            raise SystemExit("need 1 <= LO <= HI minutes")
+        change(conn, ["fade_min", args[1]], [lo, hi], f"set-range {args[1]} {lo:g} {hi:g}")
     elif cmd == "init-db":
         init_db(conn)
     else:

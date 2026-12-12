@@ -288,20 +288,25 @@ run time (not a pre-generated schedule) so the settings can be adjusted; feed no
   2 h from 22:00 + a random offset U(-90, +90) min (one draw per evening); morning fade 06:00-07:00 fixed.
   Then in linear light (x^2.2) the blue/red gains and the chroma factor, then the Oct-2026 gamma curve.
   Sources are centre-cropped to the Dells' 9:16 first (1260x2240: swww's crop is then a no-op, 3x less work).
-  Output `$XDG_RUNTIME_DIR/wallpaper-current.png` (tmpfs). ~2 s per render on a loaded spark-1, only when a
-  knob moved (~250/day), so ~9 CPU-min/day (the old switcher: 5-8 s every minute of the fade hours).
-- **Knobs** (log2 units) = base + three parts amp x z, z ~ U(-1, 1) drawn when the part's block starts (20 min,
-  3 h, 2 days; every boundary = 05:00 local + k x length): `brightness` (gamma level, 1.0 = 0), `blue` (blue/red
-  gain ratio, + = bluer), `saturation` (chroma factor). Amps 0.2 / 0.25 / 0.2 per part (Dec 10).
+  Output `$XDG_RUNTIME_DIR/wallpaper-current.png` (tmpfs). **~1 s per render, re-rendered about every minute
+  (the knobs glide).** The script sets `NUMPY_MADVISE_HUGEPAGE=0` before numpy loads: with numpy's huge-page
+  madvise a render took 8-17 s on fragmented spark-1 (Dec 12 measurement).
+- **Knobs** (log2 units) = base + three parts (`20m`, `3h`, `2d`), each amp x a path that GLIDES linearly from one
+  target z ~ U(-1, 1) to the next (user, Dec 12: gradual instead of steps, more combinations and time points).
+  Each leg's length is drawn log-uniform from `fade_min` (10-60 min, 1-6 h, 1-3 days), separately per dimension
+  and part; the largest change in a minute is ~0.04. **Until Dec 12 ~20:00 the parts were stepped blocks**
+  (20 min / 3 h / 2 days aligned at 05:00 local; those draws have `z_from` NULL). A glide's variance is 2/3 of a
+  step's (sd x 0.82). `brightness` (gamma level, 1.0 = 0), `blue` (blue/red gain ratio, + = bluer), `saturation`
+  (chroma factor). Amps 0.2 / 0.25 / 0.2 per part (Dec 10).
 - **Postgres `life_analytics` (spark-1 local, peer auth), schema `wallpaper`:** `settings` (jsonb, every change
-  is a new row with a note), `draws` (dim, scale, block_start, z; the first caller inserts, everyone reads
-  it back), `minutes` (one row a minute: knobs, `parts` jsonb, `night`, the shown image's means in linear
+  is a new row with a note), `draws` (one row per leg: dim, scale, block_start, block_end, z_from -> z;
+  a new leg starts at the old one's end, or at now after a longer gap; the first caller inserts, everyone reads it back), `minutes` (one row a minute: knobs, `parts` jsonb, `night`, the shown image's means in linear
   light `lum`/`red`/`green`/`blue_light`/`chroma`, `screen_on` = not locked and a monitor's DPMS on, `locked`
   = `pidof swaylock`). A minute without a row = the daemon was down. `wallpaper init-db` creates it.
-- **CLI:** `wallpaper` = status (knobs, each part and when its block ends, tonight's fade, rows in 24 h);
+- **CLI:** `wallpaper` = status (knobs, each part now > its target and when the leg ends, tonight's fade, rows in 24 h);
   `wallpaper brightness [LEVEL|+0.2|-0.2|reset]` (= `wallpaper-brightness`, base level, 0.25-4.0);
-  `wallpaper set amp.blue.3h 0.3` / `base.saturation 0.2` / `block_min.20m 30` / `fade.jitter_min 60`
-  (unknown keys refused). Both write a settings row and SIGUSR1 the daemon (applied at once).
+  `wallpaper set amp.blue.3h 0.3` / `base.saturation 0.2` / `fade.jitter_min 60`, `wallpaper set-range 3h 60 360`
+  (a part's leg lengths, minutes; unknown keys refused). Both write a settings row and SIGUSR1 the daemon (applied at once).
 - **A monitor black after a hotplug fixes itself within a minute:** each tick checks `swww query` and
   re-applies if any output does not show the image. Logs: `journalctl --user -u wallpaper`.
 - **nootropics reads the minutes** (`bayes_graph/ha_export.py` → the environment snapshot) as covariates
