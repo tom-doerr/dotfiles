@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Hold a key down in one window for claude-voice-ptt: key repeats every 30 ms over one Hyprland socket path.
+
+  claude-voice-ptt-hold MODS,KEY ADDRESS MAX_SECONDS LOGFILE
+
+One process for the whole hold: a `hyprctl` process per repeat stalled for 367 ms about once a minute on a loaded
+machine (Dec 12 2026), and Claude Code took such a gap for the release and sent the sentence half spoken. Ends on
+SIGTERM, when the window is gone, or after MAX_SECONDS (exit 3). Gaps over 150 ms are logged until LOG_GAPS_UNTIL.
+"""
+import os
+import socket
+import sys
+import time
+
+INTERVAL_S = 0.03
+GAP_LOG_S = 0.15
+LOG_GAPS_UNTIL = "2026-12-20"
+
+
+def send(path: str, key: str, address: str) -> str:
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(2)
+        conn.connect(path)
+        conn.sendall(f"/dispatch sendkeystate {key},repeat,address:{address}".encode())
+        return conn.recv(4096).decode(errors="replace")
+
+
+def main() -> int:
+    key, address, max_seconds, log_path = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+    path = f"{os.environ['XDG_RUNTIME_DIR']}/hypr/{os.environ['HYPRLAND_INSTANCE_SIGNATURE']}/.socket.sock"
+    log_gaps = time.strftime("%Y-%m-%d") < LOG_GAPS_UNTIL
+    start = last = time.monotonic()
+    while time.monotonic() - start < max_seconds:
+        time.sleep(INTERVAL_S)
+        answer = send(path, key, address)
+        now = time.monotonic()
+        if now - last > GAP_LOG_S and log_gaps:
+            with open(log_path, "a") as log:
+                log.write(f"{time.strftime('%H:%M:%S')}.000 gap {(now - last) * 1000:.0f} ms between repeats\n")
+        last = now
+        if answer.strip() != "ok":
+            with open(log_path, "a") as log:
+                log.write(f"{time.strftime('%H:%M:%S')}.000 FAIL repeat: {answer.strip()[:120]}\n")
+            return 1
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
