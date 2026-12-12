@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Push-to-talk for Claude Code from anywhere, without moving focus (user, Dec 12 2026: "hold the right thumb key;
+# release = transcribe and send; holding prevents recording by accident").
+#
+# The Voyager's right inner-row thumb key (Backspace on tap) sends F14 while HELD. Hyprland runs
+#   claude-voice-ptt down   on the F14 press     (bind  = , code:192, exec, ...)
+#   claude-voice-ptt up     on the F14 release   (bindr = , code:192, exec, ...)
+# `down` holds Alt+K in the most recently used Claude Code window (claude-window-pick.sh) with
+# `hyprctl dispatch sendkeystate`, re-sending key repeats, because Claude Code recognises a held key by its stream of
+# repeats; `up` lets go there. Claude Code side (~/.claude): keybindings.json binds meta+k to voice:pushToTalk,
+# settings.json has voice {mode: hold, autoSubmit: true}, so the release transcribes and sends.
+#
+#   claude-voice-ptt probe   show the target, send nothing
+#
+# Limits: sendkeystate reaches only windows on a workspace shown on some monitor (as claude-voice-toggle's
+# sendshortcut); a recording is cut after MAX_SECONDS even if the key stays down (a stuck key must not stream
+# audio for hours).
+set -euo pipefail
+
+LOG="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/claude-voice-ptt.log"
+STATE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/claude-voice-ptt.state"
+KEY="ALT,k"
+REPEAT_S=0.04
+MAX_SECONDS=300
+
+log() { printf '%s %s\n' "$(date +%H:%M:%S.%3N)" "$*" >> "$LOG"; }
+
+die() {
+  log "FAIL $1"
+  notify-send -u critical "claude-voice-ptt" "$1" 2>/dev/null || true
+  echo "claude-voice-ptt: $1" >&2
+  exit 1
+}
+
+# shellcheck source=claude-window-pick.sh
+source "$(dirname "$(readlink -f "$0")")/claude-window-pick.sh"
+
+send() {  # STATE ADDRESS
+  hyprctl dispatch sendkeystate "$KEY,$1,address:$2" > /dev/null
+}
+
+release() {
+  [ -f "$STATE" ] || return 0
+  local pid addr
+  read -r pid addr < "$STATE" || true
+  rm -f "$STATE"
+  [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null || true
+  [ -n "${addr:-}" ] && send up "$addr"
+  log "up -> ${addr:-?}"
+}
+
+case "${1:-}" in
+  probe)
+    find_claude_target
+    printf 'target : %s\naddress: %s\nvisible: %s\n' "$TARGET_TITLE" "$TARGET" "${TARGET_VISIBLE:-no}"
+    ;;
+  down)
+    release  # a press while an old one is still held: let that one go first
+    find_claude_target
+    [ -n "${TARGET_VISIBLE:-}" ] || die "no Claude Code window on a visible workspace (target: $TARGET_TITLE)"
+    send down "$TARGET"
+    (
+      end=$((SECONDS + MAX_SECONDS))
+      while [ "$SECONDS" -lt "$end" ]; do
+        sleep "$REPEAT_S"
+        send repeat "$TARGET" || break
+      done
+      log "cut after ${MAX_SECONDS}s"
+      "$0" up
+    ) &
+    printf '%s %s\n' "$!" "$TARGET" > "$STATE"
+    disown
+    log "down -> $TARGET ($TARGET_TITLE)"
+    ;;
+  up)
+    release
+    ;;
+  *)
+    echo "usage: claude-voice-ptt down|up|probe" >&2
+    exit 2
+    ;;
+esac
