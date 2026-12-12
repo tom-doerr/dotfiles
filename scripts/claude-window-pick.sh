@@ -71,8 +71,41 @@ pick_target() {
   [ -n "$TARGET" ] || die "no Claude Code window found"
 }
 
+# The /proc walk above costs ~0.4 s on a loaded spark-1, and a voice key must answer at once (user, Dec 12 2026:
+# "it takes a relatively long time to start recording"). The window PIDs that host a Claude session change only
+# when a session starts or ends, so they are cached; the cache is used while it is newer than the sessions folder
+# (a started or ended session touches it) and every PID in it is still a window. Refresh in the background after a
+# press: find_claude_target_cached ... ; refresh_claude_cache &
+CLAUDE_CACHE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/claude-windows.cache"
+
+refresh_claude_cache() {
+  load_windows
+  collect_claude_windows
+  local tmp="$CLAUDE_CACHE.$$"
+  printf '%s\n' "${!IS_CLAUDE[@]}" > "$tmp" && mv "$tmp" "$CLAUDE_CACHE"
+}
+
 find_claude_target() {
   load_windows
   collect_claude_windows
+  pick_target
+}
+
+find_claude_target_cached() {
+  load_windows
+  local pid
+  if [ -s "$CLAUDE_CACHE" ] && [ "$CLAUDE_CACHE" -nt "$HOME/.claude/sessions" ]; then
+    IS_CLAUDE=()
+    while read -r pid; do
+      [ -n "$pid" ] || continue
+      if [ -z "${IS_WINDOW[$pid]:-}" ]; then IS_CLAUDE=(); break; fi  # a cached window is gone: walk again
+      IS_CLAUDE["$pid"]=1
+    done < "$CLAUDE_CACHE"
+  fi
+  if [ "${#IS_CLAUDE[@]}" -eq 0 ]; then
+    collect_claude_windows
+    local tmp="$CLAUDE_CACHE.$$"
+    printf '%s\n' "${!IS_CLAUDE[@]}" > "$tmp" && mv "$tmp" "$CLAUDE_CACHE"
+  fi
   pick_target
 }

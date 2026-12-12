@@ -56,7 +56,7 @@ case "${1:-}" in
     ;;
   down)
     release  # a press while an old one is still held: let that one go first
-    find_claude_target
+    find_claude_target_cached
     [ -n "${TARGET_VISIBLE:-}" ] || die "no Claude Code window on a visible workspace (target: $TARGET_TITLE)"
     send down "$TARGET"
     (
@@ -71,6 +71,8 @@ case "${1:-}" in
     printf '%s %s\n' "$!" "$TARGET" > "$STATE"
     disown
     log "down -> $TARGET ($TARGET_TITLE)"
+    ( refresh_claude_cache ) > /dev/null 2>&1 &
+    disown
     ;;
   up)
     release
