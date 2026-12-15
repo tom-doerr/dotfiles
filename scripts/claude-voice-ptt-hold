@@ -7,6 +7,7 @@ One process for the whole hold: a `hyprctl` process per repeat stalled for 367 m
 machine (Dec 12 2026), and Claude Code took such a gap for the release and sent the sentence half spoken. Ends on
 SIGTERM, when the window is gone, or after MAX_SECONDS (exit 3). Gaps over 150 ms are logged until LOG_GAPS_UNTIL.
 """
+import ctypes
 import os
 import socket
 import sys
@@ -25,8 +26,23 @@ def send(path: str, key: str, address: str) -> str:
         return conn.recv(4096).decode(errors="replace")
 
 
+def lock_memory(log_path: str) -> None:
+    """Keep this process in RAM for the hold (~35 MB, freed at exit).
+
+    CPU priority is already high: Hyprland runs at nice -15 and its exec children inherit it. The stalls of up to
+    942 ms (Dec 15 2026, 10:30) came with spark-1 at load ~150, tasks waiting on memory 31-44 % of the time and
+    ~60 MB/s swapped in; a process paged out mid-hold waits for its pages however high its priority, and a 60 s
+    probe at nice -15 and load 67 never woke more than 22 ms late. RLIMIT_MEMLOCK is unlimited here.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mlockall(1 | 2) != 0:  # MCL_CURRENT | MCL_FUTURE
+        with open(log_path, "a") as log:
+            log.write(f"{time.strftime('%H:%M:%S')}.000 mlockall failed: errno {ctypes.get_errno()} (repeats may stall)\n")
+
+
 def main() -> int:
     key, address, max_seconds, log_path = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+    lock_memory(log_path)
     path = f"{os.environ['XDG_RUNTIME_DIR']}/hypr/{os.environ['HYPRLAND_INSTANCE_SIGNATURE']}/.socket.sock"
     log_gaps = time.strftime("%Y-%m-%d") < LOG_GAPS_UNTIL
     start = last = time.monotonic()
