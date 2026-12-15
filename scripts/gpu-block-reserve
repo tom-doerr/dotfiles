@@ -4,12 +4,15 @@
 A new GPU context needs one physically contiguous block (>= 2 MiB); on a fragmented host there is
 none, and new terminals crash. This daemon holds locked 2 MiB huge pages and frees some when a
 launcher asks, so the driver finds a block right then. Refill: try one block now and then; below
-LOW, run drop-caches (at most every DROP_EVERY s), which frees enough cache to collect again.
+LOW, run drop-caches (again after MIN_GAP while it pays off, backing off when it yields few blocks), which frees enough cache to collect again.
 
 usage: gpu-block-reserve daemon | release N | status"""
 import ctypes, mmap, os, select, socket, subprocess, sys, time
 
-TARGET, LOW, DROP_EVERY, H = 64, 24, 1800, 2 << 20
+TARGET, H = 128, 2 << 20  # 256 MiB: ~25 launches at ~5 blocks each (busiest day so far: 20)
+LOW = 16  # drop-caches only below ~3 launches' worth: one drop throws ~9 GiB of cache away for ~10-26 blocks,
+          # while trying one fault every 2 s collects ~1 block a minute for free (Dec 15)
+MIN_GAP, MAX_GAP, GOOD = 120, 1800, 8  # drop-caches again after MIN_GAP while drops yield >= GOOD blocks, else back off x2
 SOCK = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'gpu-block-reserve.sock')
 
 
@@ -25,6 +28,10 @@ def log(msg):
     print(msg, flush=True)
 
 
+def cached_gib():
+    return int(next(l for l in open('/proc/meminfo') if l.startswith('Cached:')).split()[1]) / 2**20
+
+
 def daemon():
     libc = ctypes.CDLL(None, use_errno=True)
     m = mmap.mmap(-1, (TARGET + 1) * H, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
@@ -32,8 +39,8 @@ def daemon():
     if libc.madvise(ctypes.c_void_p(base), ctypes.c_size_t(TARGET * H), 14):  # MADV_HUGEPAGE
         raise OSError(ctypes.get_errno(), 'madvise HUGEPAGE')
     vec = (ctypes.c_ubyte * 512)()
-    held, pause_until, burst_until, drop = [], 0.0, 0.0, None
-    last_drop = time.time() - DROP_EVERY + 300  # a restart does not drop caches at once
+    held, pause_until, burst_until, drop, judged = [], 0.0, 0.0, None, True
+    last_drop, gap, got, cache0 = time.time(), MIN_GAP, 0, 0  # first drop >= MIN_GAP after a start
 
     def call(name, *args):
         if getattr(libc, name)(*[ctypes.c_void_p(a) if i == 0 else ctypes.c_size_t(a) for i, a in enumerate(args)]):
@@ -77,22 +84,27 @@ def daemon():
                     pause_until = now + 10
                     log(f'release {cmd[1]} on request: {reply}')
                 else:
-                    reply = f'held {len(held)} last_drop {int(now - last_drop)}s ago'
+                    reply = f'held {len(held)} last_drop {int(now - last_drop)}s ago next_drop_gap {gap}s'
                 conn.sendall(reply.encode() + b'\n')
         except BlockingIOError:
             pass
-        if len(held) < LOW and now - last_drop > DROP_EVERY and now > pause_until:
+        if len(held) < LOW and now - last_drop > gap and now > pause_until and judged and not drop:
             drop = subprocess.Popen(['sudo', '-n', '/usr/local/bin/drop-caches'])  # seconds; requests keep flowing
-            last_drop = now
+            last_drop, cache0 = now, cached_gib()
             log(f'held {len(held)} < {LOW}: drop-caches started')
         if drop and drop.poll() is not None:
-            log(f'drop-caches rc {drop.returncode}')
-            drop, burst_until = None, now + 60
+            log(f'drop-caches rc {drop.returncode}: threw away {cache0 - cached_gib():.1f} GiB of page cache')
+            drop, burst_until, got, judged = None, now + 60, 0, False
+        if not judged and now >= burst_until:
+            gap = MIN_GAP if got >= GOOD else min(2 * gap, MAX_GAP)
+            judged = True
+            log(f'drop-caches yielded {got} blocks: next drop no sooner than {gap}s')
         if len(held) < TARGET and now > pause_until:
             n0 = len(held)
             for _ in range(10 if now < burst_until else 1):
                 if len(held) == TARGET or not try_one() and now >= burst_until:
                     break
+            got += len(held) - n0 if now < burst_until else 0
             if len(held) != n0:
                 log(f'collected {len(held) - n0}: held {len(held)}')
         select.select([srv], [], [], 0.02 if now < burst_until else 2)  # wake at once on a request
