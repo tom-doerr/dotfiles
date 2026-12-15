@@ -68,7 +68,7 @@ if [ -n "$SB" ]; then printf "%s\n" "$SB" | awk "\$1==\"D\"{if(\$5<0)u=1; s+=\$5
 if [ -r "$CS" ]; then awk "$TB \$1==\"lz4\"{l4=tb(\$3);l4c=tb(\$2)} \$1==\"zstd\"{zl=tb(\$3);zc=tb(\$2)} \$1==\"incompressible\"{il=tb(\$3)} END{printf \"%d %d %d %d %d\n\", l4/1073741824,(l4c>0?l4*100/l4c:0),zl/1073741824,(zc>0?zl*100/zc:0),il/1073741824}" "$CS"; else echo "0 0 0 0 0"; fi
 CGV=""; for d in "$BASE"/dev-*; do l=$(lbl "$d"); case "$l" in ssd.*) ;; *) continue;; esac; cg=$(awk "/^current:/{gsub(/%/,\"\"); print \$2; exit}" "$d/congested" 2>/dev/null); mr=$(awk "/median read latency:/{v=\$4; if(\$5==\"ms\")v*=1000; if(\$5==\"s\")v*=1000000; printf \"%d\", v; exit}" "$d/congested" 2>/dev/null); CGV="$CGV|${l##*.}:${cg:--1}:${mr:--1}"; done
 if [ -n "$CGV" ]; then echo "${CGV#|}"; else echo -1; fi
-DV=""; for d in "$BASE"/dev-*; do l=$(lbl "$d"); [ -z "$l" ] && continue; b=$(basename "$(readlink -f "$d/block" 2>/dev/null)" 2>/dev/null); [ -z "$b" ] && continue; st=$(awk -v n="$b" "\$3==n{printf \"%d:%d:%d:%d:%d\", \$4,\$8,\$6,\$10,\$13; f=1; exit} END{if(!f)printf \"0:0:0:0:0\"}" /proc/diskstats); up=$(printf "%s\n" "$FU" | awk -v L="$l" "\$1==L{for(i=1;i<=NF;i++)if(\$i~/%\$/){q=\$i;gsub(/%/,\"\",q);print q;exit}}"); mr=$(awk "/median read latency:/{v=\$4; if(\$5==\"ms\")v*=1000; if(\$5==\"s\")v*=1000000; printf \"%d\", v; exit} END{}" "$d/congested" 2>/dev/null); pb=${b%p[0-9]*}; case "$l" in hdd.*) tp=$(awk "/^nas_smart_temperature_celsius\\{disk=\"$pb\"\\}/{print \$2*1000; exit}" /var/lib/prometheus/node-exporter/nas_smart.prom 2>/dev/null);; *) tp=$(cat /sys/block/$pb/device/hwmon*/temp1_input /sys/block/$pb/device/hwmon/hwmon*/temp1_input 2>/dev/null | head -1);; esac; dr=$(printf "%s\n" "$SB" | awk -v n="${d##*/}" "\$1==\"D\"&&\$2==n{print \$3}"); DV="$DV|$l:$st:${up:--1}:${mr:--1}:${tp:--1}:${dr:--1}"; done; if [ -n "$DV" ]; then echo "${DV#|}"; else echo -1; fi
+DV=""; for d in "$BASE"/dev-*; do l=$(lbl "$d"); [ -z "$l" ] && continue; b=$(basename "$(readlink -f "$d/block" 2>/dev/null)" 2>/dev/null); [ -z "$b" ] && continue; st=$(awk -v n="$b" "\$3==n{printf \"%d:%d:%d:%d:%d\", \$4,\$8,\$6,\$10,\$13; f=1; exit} END{if(!f)printf \"0:0:0:0:0\"}" /proc/diskstats); up=$(printf "%s\n" "$FU" | awk -v L="$l" "\$1==L{for(i=1;i<=NF;i++)if(\$i~/%\$/){q=\$i;gsub(/%/,\"\",q);print q;exit}}"); mr=$(awk "/median read latency:/{v=\$4; if(\$5==\"ms\")v*=1000; if(\$5==\"s\")v*=1000000; printf \"%d\", v; exit} END{}" "$d/congested" 2>/dev/null); pb=${b%p[0-9]*}; case "$l" in hdd.*) tp=$(awk "/^nas_smart_temperature_celsius\\{disk=\"$pb\"\\}/{print \$2*1000; exit}" /var/lib/prometheus/node-exporter/nas_smart.prom 2>/dev/null);; *) tp=$(cat /sys/block/$pb/device/hwmon*/temp1_input /sys/block/$pb/device/hwmon/hwmon*/temp1_input 2>/dev/null | head -1);; esac; dr=$(printf "%s\n" "$SB" | awk -v n="${d##*/}" "\$1==\"D\"&&\$2==n{print \$3}"); us=$(printf "%s\n" "$FU" | awk -v L="$l" "\$1==L&&\$6~/^[0-9]+\$/&&\$7~/^[0-9]+\$/{print \$6\":\"\$7; exit}"); DV="$DV|$l:$st:${up:--1}:${mr:--1}:${tp:--1}:${dr:--1}:${us:--1:-1}"; done; if [ -n "$DV" ]; then echo "${DV#|}"; else echo -1; fi
 OB=""; for d in "$BASE"/dev-*; do case "$(lbl "$d")" in *optane*) OB="$d";; esac; done; if [ -n "$OB" ]; then ou=$(printf "%s\n" "$FU" | awk "/optane/{print \$7; exit}"); os=$(printf "%s\n" "$FU" | awk "/optane/{print \$6; exit}"); ob=$(basename "$(readlink -f "$OB/block" 2>/dev/null)" 2>/dev/null); pn=${ob%p[0-9]*}; ot=$(cat /sys/block/$pn/device/hwmon*/temp1_input 2>/dev/null | head -1); fg=$(printf "%s\n" "$SB" | awk "\$1==\"G\"{print \$2}"); oc=$(awk "/^cached/{print \$2; exit}" "$OB/alloc_debug" 2>/dev/null); of=$(awk "/^free/{print \$2; exit}" "$OB/alloc_debug" 2>/dev/null); obs=$(printf "%s\n" "$SB" | awk -v n="${OB##*/}" "\$1==\"D\"&&\$2==n{print \$4}" | awk "{v=\$1+0; u=substr(\$1,length(\$1)); if(u==\"k\")v*=1024; else if(u==\"M\")v*=1048576; else if(u==\"G\")v*=1073741824; printf \"%d\", v}"); rs=$(head -1 "$BASE/reconcile_status" 2>/dev/null | awk "{ if(\$1==\"scanning:\"){ t=\$2; sub(/,\$/,\"\",t); if(\$3 ~ /%/){p=\$3; sub(/%,?/,\"\",p); d=\$5; sub(/,\$/,\"\",d); printf \"scan:%s:%s:%s\", t, p, d} else printf \"scan:%s:-:-\", t } else if(\$1==\"processing\"){ k=\$2\"_\"\$3; sub(/:\$/,\"\",k); printf \"proc:%s\", k } else if(\$1==\"waiting:\") printf \"wait\"; else if(\$1==\"between\") printf \"between\"; else printf \"-\" }"); echo "${ou:--1}|${os:--1}|${ot:-0}|${fg:-?}|$([ -n "$obs" ] && echo $(( ${oc:-0} * obs )) || echo -1)|${rs:--}|$([ -n "$obs" ] && echo $(( ${of:--1} * obs )) || echo -1)"; else echo -1; fi
 PR="$BASE/counters/data_read_promote"; if [ -r "$PR" ]; then awk "$TB /since mount:/{print int(tb(\$NF)); f=1; exit} END{if(!f)print 0}" "$PR"; else echo 0; fi
 echo PROBE_END'
@@ -307,6 +307,8 @@ if [[ "$host" == "nas" && "${devs:-}" == *:* && "${pdevs:-}" == *:* ]]; then
   # latency in us -> "  16µs" below 1 ms, " 3.3ms" above; a fixed %.1fms showed the
   # Optane (median read ~16 us) as 0.0 (Sep 20 2026). if/else, not ?: (mawk).
   function fl(u,  s){ if(u<1000) s=sprintf("%4d\xc2\xb5s", u); else s=sprintf("%4.1fms", u/1000); return s }
+  # bytes -> binary units like bcachefs fs usage -h: 2.9T, 571G; unknown -> red ?
+  function hs(b){ if(b<0) return "<span color=\"#ff5555\">?</span>"; if(b>=1099511627776) return sprintf("%.1fT", b/1099511627776); return sprintf("%.0fG", b/1073741824) }
   BEGIN{
     if(dt<1)dt=1
     n=split(prv,P,"|"); for(i=1;i<=n;i++){k=index(P[i],":"); if(k)p[substr(P[i],1,k-1)]=substr(P[i],k+1)}
@@ -325,6 +327,10 @@ if [[ "$host" == "nas" && "${devs:-}" == *:* && "${pdevs:-}" == *:* ]]; then
       # old cache line. Shown for the SSD members only (the HDDs are always 1). No apostrophes
       # in these comments: the awk program sits inside a single-quoted shell string.
       dur[t]=(F[9]=="")?-1:F[9]+0; dg[t]=grp
+      # 10th/11th subfields (Dec 15 2026, user: show absolute sizes) = fs usage Size and Used in
+      # bytes; -1 or empty = unknown. gap = buckets in use (Size x Use%) minus live data: space
+      # held by partly empty buckets (btree buckets on the Lexars, cache buckets on the FIKWOT).
+      dsz[t]=(F[10]==""||F[10]<0)?-1:F[10]+0; dud[t]=(F[11]==""||F[11]<0)?-1:F[11]+0
       if(l in p){split(p[l],Q,":")
         u=(F[5]-Q[5])/dt/10; if(u<0)u=0; if(u>100)u=100
       } else u=0
@@ -349,11 +355,19 @@ if [[ "$host" == "nas" && "${devs:-}" == *:* && "${pdevs:-}" == *:* ]]; then
       U=U sprintf("  %s %3d%%", k, (uc[k]?us[k]/uc[k]:0)+0.5)
     }
     B=B "MB \xe2\x94\x82"; I=I " \xe2\x94\x82"; L=L " \xe2\x94\x82"; U=U " \xe2\x94\x82"
+    # all HDDs are the same 25.5T model: their size is printed once, not seven times (row width)
+    hsz=-1; for(i=1;i<=cnt;i++){t=order[i]; if(dg[t]=="hdd"){ if(dsz[t]<0){hsz=-1; break}; if(hsz<0||dsz[t]<hsz) hsz=dsz[t] } }
+    O=O sprintf("  hdd %s", hs(hsz))
     for(i=1;i<=cnt;i++){t=order[i]
       # fill comes from fs usage (sb_lock job): -1 = the job missed its deadline
       if(fill[t]<0) fs="<span color=\"#ff5555\"> ?%</span>"; else fs=sprintf("%2d%%", fill[t])
-      O=O sprintf("  %s %s/%2d\xc2\xb0", t, fs, tmp[t]/1000)
-      if(dg[t]!="hdd"){ if(dur[t]<0) O=O " <span color=\"#ff5555\">dur?</span>"; else O=O sprintf(" dur%d", dur[t]) }
+      if(dg[t]=="hdd") O=O sprintf(" %s %s/%2d\xc2\xb0", t, fs, tmp[t]/1000)
+      else {
+        gp=-1; if(dsz[t]>=0 && dud[t]>=0 && fill[t]>=0){ gp=dsz[t]*fill[t]/100-dud[t]; if(gp<0) gp=0 }
+        # a gap under 1 GiB (the Optane: one btree node per 256 KiB bucket) is left out for row width
+        O=O sprintf("  %s %s %s/%2d\xc2\xb0", t, hs(dsz[t]), fs, tmp[t]/1000); if(gp<0||gp>=1073741824) O=O " gap " hs(gp)
+        if(dur[t]<0) O=O " <span color=\"#ff5555\">dur?</span>"; else O=O sprintf(" dur%d", dur[t])
+      }
       # the Optane is the only member of the "opt" aggregate, so its per-device entry on the
       # BW/IOPS/LAT/UTIL rows repeated the aggregate verbatim; dropped to fit (Sep 20 2026).
       if(t=="op") continue
