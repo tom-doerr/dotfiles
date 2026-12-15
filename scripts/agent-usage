@@ -18,18 +18,21 @@ waybar row sits directly under the first: usage bar longer than time bar = burni
 quota faster than the clock.  Both rows share one cached fetch per source (STATE_DIR).
 A source that cannot be read shows as a red "no data" segment in its place: never as
 old numbers, and never by silently dropping out of the row.
+Fresh Codex samples also update planning state, textfile metrics and Fulcrum
+calendar reminders. Reset credits are read-only, redemption is manual.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import html
 import json
 import os
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOME = Path.home()
@@ -58,7 +61,7 @@ def fetch_json(url: str, headers: dict[str, str], timeout: int = 15) -> dict:
         capture_output=True, text=True, timeout=timeout + 5,
     )
     if out.returncode != 0:
-        raise RuntimeError(f"curl exit {out.returncode}: {out.stderr.strip()[:200]}")
+        raise RuntimeError(f"curl exit {out.returncode}")
     return json.loads(out.stdout)
 
 
@@ -71,7 +74,9 @@ def claude_usage(timeout: int = 15) -> dict:
     # (it does, if polled every couple of minutes). Without this check that body
     # caches as a valid payload and every bar silently disappears.
     if "limits" not in payload:
-        raise RuntimeError(f"unexpected payload: {json.dumps(payload)[:200]}")
+        if (payload.get("error") or {}).get("type") == "rate_limit_error":
+            raise RuntimeError("Claude rate_limit_error")
+        raise RuntimeError("invalid Claude usage response")
     return payload
 
 
@@ -99,16 +104,139 @@ def claude_entries(payload: dict) -> list[dict]:
 
 
 def codex_usage(timeout: int = 15) -> dict:
-    """The `rate_limit` object of /wham/usage (the rest of the payload names the
-    account, so it is not cached). Raises on any failure — callers show that."""
+    """Keep only quota fields. Never persist account or individual credit data."""
     tokens = json.loads(CODEX_AUTH.read_text())["tokens"]
-    payload = fetch_json(CODEX_USAGE_URL, {"Authorization": f"Bearer {tokens['access_token']}",
-                                           "ChatGPT-Account-Id": tokens["account_id"]}, timeout)
-    # An expired token or a refused request is a JSON body too: without this check
-    # it would cache as a valid payload with no bars in it.
+    headers = {"Authorization": f"Bearer {tokens['access_token']}",
+               "ChatGPT-Account-Id": tokens["account_id"]}
+    payload = fetch_json(CODEX_USAGE_URL, headers, timeout)
     if not isinstance(payload.get("rate_limit"), dict):
-        raise RuntimeError(f"unexpected payload: {json.dumps(payload)[:200]}")
-    return payload["rate_limit"]
+        raise RuntimeError("invalid Codex usage response (check authentication token)")
+    limits = payload["rate_limit"]
+    result = {"limit_reached": limits.get("limit_reached")}
+    for key in ("primary_window", "secondary_window"):
+        if win := limits.get(key):
+            result[key] = {k: win[k] for k in ("used_percent", "limit_window_seconds", "reset_at")}
+    if not any(result.get(key) for key in ("primary_window", "secondary_window")):
+        raise RuntimeError("no usable Codex limits")
+    summary = payload.get("rate_limit_reset_credits") or {}
+    count = summary.get("available_count")
+    applicable = summary.get("applicable_available_count")
+    if type(count) is int and count >= 0:
+        result["available_count"] = count
+        if type(applicable) is int and 0 <= applicable <= count:
+            result["applicable_available_count"] = applicable
+        if count:
+            result["expires_at"] = credit_expiry(headers, count, timeout)
+    return result
+
+
+def credit_expiry(headers, count, timeout):
+    # The menu reads a separate list. Reuse its earliest expiry until inventory changes.
+    try:
+        old = json.loads((STATE_DIR / "codex.json").read_text())["payload"]
+        if old.get("available_count") == count and (old.get("expires_at") or 0) > time.time():
+            return old["expires_at"]
+    except (OSError, ValueError, KeyError):
+        pass
+    try:
+        details = fetch_json("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
+                             headers, timeout)
+        dates = [datetime.fromisoformat(c["expires_at"].replace("Z", "+00:00")).timestamp()
+                 for c in details["credits"] if c["status"] == "available" and c.get("expires_at")]
+        return min((d for d in dates if d > time.time()), default=None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError):
+        return None  # missing details must not hide valid quota bars
+
+
+def planning(limits, now):
+    week = next((w for w in (limits.get("primary_window"), limits.get("secondary_window"))
+                 if w and w["limit_window_seconds"] == WEEK_WINDOW), {})
+    used, end = week.get("used_percent"), week.get("reset_at")
+    state = {k: limits.get(k) for k in ("available_count", "applicable_available_count", "expires_at")}
+    signal = "nothing to do"
+    if state["available_count"]:
+        valid = end and now < end <= now + WEEK_WINDOW and used is not None
+        if state["applicable_available_count"] or (valid and used >= 95 and end - now > 86400):
+            signal = "redeem now"
+        elif valid and used < 100 * (1 - (end - now) / WEEK_WINDOW):
+            signal = "route more work to Codex"
+    return dict(state, weekly_used_percent=used, reset_at=end, signal=signal, fetched_at=now)
+
+
+def atomic_write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+def metrics(state):
+    names = {"available_count": "resets_available", "applicable_available_count": "resets_applicable",
+             "expires_at": "reset_expiry_timestamp_seconds", "weekly_used_percent": "weekly_used_percent",
+             "reset_at": "weekly_reset_timestamp_seconds", "fetched_at": "sample_timestamp_seconds"}
+    data = "".join(f"agent_usage_codex_{name} {state[key]}\n" for key, name in names.items()
+                   if type(state[key]) in (int, float))
+    atomic_write(HOME / ".local/share/node_exporter/textfile/agent_usage_codex.prom", data)
+
+
+DEADLINE = "Last chance to redeem the Codex usage reset"
+FRONT = "Front-load Codex work this week before the reset expires"
+REDEEM = "Redeem now — check the Codex usage reset in /usage"
+LEGACY = "Redeem the Codex usage reset (expires 26.12. 07:03)"
+
+
+def calendar(*args):
+    return subprocess.run([str(HOME / ".local/bin/fulcrum"), "cal", *args],
+                          capture_output=True, text=True, timeout=10, check=True).stdout
+
+
+def reminders(state):
+    count, expiry = state["available_count"], state["expires_at"]
+    if count is None:
+        return
+    path = STATE_DIR / "calendar.json"
+    try:
+        previous = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        previous = {}
+    now = state["fetched_at"]
+    urgent = state["signal"] == "redeem now"
+    target = dict(count=count, expiry=expiry, urgent=urgent)
+    if previous == target:
+        return
+    events = json.loads(calendar("ls", "--json", "--days", "366", "--past", "30"))["events"]
+    existing = {e["title"]: str(e["id"]) for e in events}
+    # Adopt the manually scheduled deadline in place.
+    if LEGACY in existing and DEADLINE not in existing:
+        existing[DEADLINE] = existing[LEGACY]
+    changed = previous.get("expiry") != expiry
+    for title in (DEADLINE, FRONT, REDEEM):
+        if title not in existing:
+            continue
+        if (not count or (title == REDEEM and not urgent)
+                or (title == FRONT and changed and previous.get("expiry") and expiry)):
+            calendar("done", existing.pop(title))
+
+    def local(ts):
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+    def alert(title, ts):
+        calendar("add", title, "--at", local(ts), "--until", local(ts + 3600), "--remind", "0m")
+
+    if count and expiry and changed:
+        if DEADLINE in existing:
+            calendar("set", existing[DEADLINE], f"title={DEADLINE}", f"at={local(expiry)}",
+                     "remind=1d,2h")
+        else:
+            calendar("add", DEADLINE, "--kind", "deadline", "--at", local(expiry), "--remind", "1d,2h")
+        end = datetime.fromtimestamp(expiry)
+        monday = (end - timedelta(days=end.weekday())).replace(hour=9, minute=0, second=0, microsecond=0)
+        start = max(monday.timestamp(), now + 60)
+        if start < expiry - 86400 and FRONT not in existing and (not urgent or start > now + 60):
+            alert(FRONT, start)
+    if urgent and REDEEM not in existing and (not expiry or now + 60 < expiry):
+        alert(REDEEM, now + 60)
+    atomic_write(path, json.dumps(target))
 
 
 def codex_entries(limits: dict) -> list[dict]:
@@ -259,6 +387,13 @@ def cached_payload(name: str, fetch, max_age: float = CACHE_FRESH) -> dict:
     """Source `name`'s payload, fetched at most every `max_age` seconds: two waybar
     rows poll this, and within CACHE_FRESH they share one fetch. A failed fetch
     raises; an older payload is never shown in its place."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (STATE_DIR / f"{name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return read_or_fetch(name, fetch, max_age)
+
+
+def read_or_fetch(name, fetch, max_age):
     state = STATE_DIR / f"{name}.json"
     try:
         cached = json.loads(state.read_text())
@@ -267,10 +402,15 @@ def cached_payload(name: str, fetch, max_age: float = CACHE_FRESH) -> dict:
     except (OSError, ValueError, KeyError):
         pass  # no usable cache: fetch
     payload = fetch()
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = state.with_suffix(f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps({"fetched_at": time.time(), "payload": payload}))
-    tmp.replace(state)
+    now = time.time()
+    snapshot = planning(payload, now) if name == "codex" else {"fetched_at": now}
+    atomic_write(state, json.dumps(dict(snapshot, payload=payload)))
+    if name == "codex":
+        for publish in (metrics, reminders):
+            try:
+                publish(snapshot)
+            except Exception as err:
+                print(f"Codex {publish.__name__} failed ({type(err).__name__})", file=sys.stderr)
     return payload
 
 
@@ -300,14 +440,18 @@ def main() -> int:
     args = ap.parse_args()
 
     entries, problems = [], []
+    credits = {}
     for label, name, fetch, parse in SOURCES:
         try:
             payload = cached_payload(name, fetch, args.max_age)
             got = parse(payload)
+            if name == "codex":
+                credits = payload
             if not got:
-                raise RuntimeError(f"no usable limits in the payload ({sorted(payload)[:6]})")
+                raise RuntimeError("no usable limits in the payload")
         except Exception as err:  # network, token, JSON shape: shown in the row, never dropped
-            problems.append(f"{name}: {type(err).__name__}: {err}")
+            detail = f": {err}" if isinstance(err, RuntimeError) else ""
+            problems.append(f"{name}: {type(err).__name__}{detail}")
             got = [{"label": label, "percent": None, "last_ok_age": last_ok_age(name)}]
         entries.extend(got)
 
@@ -332,6 +476,15 @@ def main() -> int:
             pace = f", {e['percent'] / elapsed * 100:.0f}% of quota projected at reset" if elapsed >= 5 else ""
             line += f"\n    {elapsed}% of the window elapsed{pace}"
         tip.append(line)
+    count = credits.get("available_count")
+    if count and (credits.get("expires_at") is None or credits["expires_at"] > time.time()):
+        badge = f" ↺{count}"
+        text += " " * len(badge) if args.row == "time" else badge
+        expiry = credits.get("expires_at")
+        when = datetime.fromtimestamp(expiry).astimezone().strftime("%d %b %Y %H:%M %Z") if expiry else "unknown"
+        applicable = credits.get("applicable_available_count")
+        status = "unknown" if applicable is None else f"{applicable} of {count}"
+        tip.append(f"Codex resets: {count} available, applicable now: {status}, next expiry: {when}")
     tip.append("\nTop row = window elapsed, bottom row = quota used; usage bar shorter means")
     tip.append("you are under pace. Usage-bar colour: white on track, yellow = >100% of quota")
     tip.append("projected and >=10 pts ahead of the clock, red = >150% and >=25 pts ahead, or >=90% used.")

@@ -218,11 +218,11 @@ def test_nonzero_usage_always_lights_a_cell():
     assert au.filled_cells(100) == 10
 
 
-def test_colour_only_warns_near_the_limit():
+def test_colour_without_pace_only_warns_at_critical_usage():
     assert au.colour({"percent": 63, "severity": "normal"}) is None
-    assert au.colour({"percent": 75, "severity": "normal"}) == au.COL_WARN
+    assert au.colour({"percent": 75, "severity": "normal"}) is None
     assert au.colour({"percent": 95, "severity": "normal"}) == au.COL_CRIT
-    assert au.colour({"percent": 10, "severity": "warning"}) == au.COL_WARN
+    assert au.colour({"percent": 10, "severity": "warning"}) is None
 
 
 def test_codex_entries_one_bar_per_window():
@@ -357,3 +357,116 @@ def test_error_payload_is_rejected_not_cached(monkeypatch, tmp_path):
         assert "rate_limit_error" in str(err)
     else:
         raise AssertionError("an error payload must raise, not return")
+
+
+@pytest.mark.parametrize("count,applicable,used,hours,signal", [
+    (1, 0, 30, 72, "route more work to Codex"),
+    (1, 0, 30, 150, "nothing to do"),
+    (1, 1, 30, 150, "redeem now"),
+    (1, 0, 95, 25, "redeem now"),
+    (1, 0, 95, 24, "nothing to do"),
+    (0, 0, 99, 72, "nothing to do"),
+])
+def test_codex_planning(count, applicable, used, hours, signal):
+    limits = {"available_count": count, "applicable_available_count": applicable,
+              "primary_window": {"limit_window_seconds": 18000},
+              "secondary_window": {"limit_window_seconds": au.WEEK_WINDOW,
+                                   "used_percent": used, "reset_at": 100 + hours * 3600}}
+    state = au.planning(limits, 100)
+    assert state["signal"] == signal
+    assert state["weekly_used_percent"] == used
+
+
+def test_codex_reset_cycle(monkeypatch, tmp_path, capsys):
+    import sys
+    from datetime import datetime
+
+    now = datetime(2026, 12, 15, 18).timestamp()
+    expiry = datetime(2026, 12, 26, 7, 3).timestamp()
+    monkeypatch.setattr(au.time, "time", lambda: now)
+    monkeypatch.setattr(au, "HOME", tmp_path)
+    monkeypatch.setattr(au, "STATE_DIR", tmp_path)
+    auth = tmp_path / "auth"
+    auth.write_text(json.dumps({"tokens": dict.fromkeys(["access_token", "account_id"], "")}))
+    monkeypatch.setattr(au, "CODEX_AUTH", auth)
+    monkeypatch.setattr(au, "SOURCES", [au.SOURCES[1]])
+    summary = dict(available_count=1, applicable_available_count=0)
+    calls, commands = [], []
+    events = [{"id": 6, "title": "Redeem the Codex usage reset (expires 26.12. 07:03)"}]
+
+    def fetch(url, headers, timeout):
+        calls.append(url)
+        if url == au.CODEX_USAGE_URL:
+            return dict(rate_limit_reset_credits=summary, private="excluded",
+                        rate_limit=dict(primary_window=dict(used_percent=30, reset_at=now + 600000,
+                                                            limit_window_seconds=604800)))
+        assert url.endswith("/wham/rate-limit-reset-credits")
+        return {"credits": [{"status": "available", "id": "excluded",
+                             "expires_at": datetime.fromtimestamp(expiry).astimezone().isoformat()}]}
+
+    def calendar(*args):
+        commands.append(args)
+        return json.dumps({"events": events})
+
+    monkeypatch.setattr(au, "fetch_json", fetch)
+    monkeypatch.setattr(au, "calendar", calendar)
+
+    def draw(row="usage"):
+        monkeypatch.setattr(sys, "argv", ["agent-usage", "--waybar", "--row", row])
+        assert au.main() == 0
+        captured = capsys.readouterr()
+        assert not captured.err
+        return json.loads(captured.out)
+
+    usage = draw()
+    elapsed = draw("time")
+    assert "↺1" in usage["text"] and "↺" not in elapsed["text"]
+    assert len(re.sub("<[^>]+>", "", usage["text"])) == len(re.sub("<[^>]+>", "", elapsed["text"]))
+    assert "applicable now: 0 of 1" in usage["tooltip"] and "07:03" in usage["tooltip"]
+    assert len(calls) == 2
+    assert commands[1][:2] == ("set", "6") and "remind=1d,2h" in commands[1]
+    assert "at=2026-12-26 07:03" in commands[1]
+    assert commands[2][:2] == ("add", au.FRONT) and "2026-12-21 09:00" in commands[2]
+    snapshot = (tmp_path / "codex.json").read_text()
+    assert "excluded" not in snapshot and json.loads(snapshot)["expires_at"] == expiry
+    prom = next(tmp_path.rglob("*.prom"))
+    assert "agent_usage_codex_resets_available 1" in prom.read_text()
+    events[0]["title"] = au.DEADLINE
+    events.append({"id": 7, "title": au.FRONT})
+    now += 300
+    summary["applicable_available_count"] = 1
+    draw()
+    assert commands[-1][:2] == ("add", au.REDEEM)
+    events.append({"id": 8, "title": au.REDEEM})
+    now += 300
+    draw()
+    assert len(commands) == 5 and len(calls) == 4
+    now += 300
+    summary.update(available_count=0, applicable_available_count=0)
+    assert "↺" not in draw()["text"]
+    assert commands[-3:] == [("done", str(i)) for i in (6, 7, 8)]
+    assert "agent_usage_codex_resets_available 0" in prom.read_text()
+    assert "expiry" not in prom.read_text()
+
+
+def test_reset_details_failure_keeps_usage_and_unknown_count_does_not_cancel(monkeypatch, tmp_path):
+    monkeypatch.setattr(au, "STATE_DIR", tmp_path)
+    auth = tmp_path / "auth"
+    auth.write_text(json.dumps({"tokens": dict.fromkeys(["access_token", "account_id"], "")}))
+    monkeypatch.setattr(au, "CODEX_AUTH", auth)
+    response = {"rate_limit": {"primary_window": dict(used_percent=30, reset_at=604800,
+                                                     limit_window_seconds=604800)},
+                "rate_limit_reset_credits": {"available_count": 1}}
+
+    def fetch(url, headers, timeout):
+        if url == au.CODEX_USAGE_URL:
+            return response
+        raise RuntimeError("details unavailable")
+
+    monkeypatch.setattr(au, "fetch_json", fetch)
+    state = au.planning(au.codex_usage(), 100)
+    assert state["weekly_used_percent"] == 30 and state["expires_at"] is None
+    assert state["available_count"] == 1 and state["applicable_available_count"] is None
+    del response["rate_limit_reset_credits"]
+    monkeypatch.setattr(au, "calendar", lambda *args: pytest.fail("unknown is not zero"))
+    au.reminders(au.planning(au.codex_usage(), 100))

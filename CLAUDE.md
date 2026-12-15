@@ -913,7 +913,7 @@ plain white), bottom bar `agentpace` draws usage (private config execs swapped).
 white on track, yellow = >100 % projected at reset, red = >150 % projected or >=90 % used / server critical.
 The old >=70 % proximity yellow is gone (it read as unexplained). Bar/unit names kept to avoid CSS churn.
 **Caching: one fetch per SOURCE shared by both rows, `~/.local/state/agent-usage/{claude,codex}.json`**
-(usage row refetches when older than 240 s, pace row rides it up to `--max-age 900`).
+(bottom usage row refetches when older than 240 s, top time row rides it up to `--max-age 900`).
 **★ A failed fetch shows a red `CC no data 12m` / `CDX no data 12m` segment (minutes since the last good
 fetch) in place of that source's bars, exactly as wide as a bar segment (Oct 22 2026).** Never old
 values (user rule Oct 8: no cached metrics on displays; the old ≤1 h stale-cache grace with a dim `!`
@@ -937,9 +937,35 @@ curl's default User-Agent works. Endpoint found in the Codex binary (`strings �
 non-ChatGPT variant is `/api/codex/usage`); the app-server serves the TUIs' `account/rateLimits/read` from
 it. Response `rate_limit` = `{allowed, limit_reached, primary_window, secondary_window}`, each window
 `{used_percent, limit_window_seconds, reset_after_seconds, reset_at}` (Pro: weekly primary, secondary
-null); only `rate_limit` is cached (the rest names the account), plus `credits`, `model_usage`,
-`spend_control`. The token lives ~10 days and Codex refreshes it into auth.json (`last_refresh`); an
-expired one = `no data` with the server's answer in the tooltip.
+null). Only the fields used for display and planning are cached. An expired token gives
+`no data` with a sanitized error in the tooltip.
+
+**Codex banked resets (Dec 15 2026).** The bottom row appends ↺ and the count, with
+matching space above. Both tooltips show local expiry and the server's applicable count.
+The [Codex client](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client/rate_limit_resets.rs)
+reads `GET /wham/rate-limit-reset-credits` for `credits[].expires_at`. We reuse the earliest
+available expiry until count changes or expiry passes. The shared usage poll still runs
+every five minutes. No redemption calls. Tom redeems manually in `/usage`.
+[OpenAI's manual eligibility rule](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex)
+is less than 80% remaining in a covered allowance. The public client only parses
+`available_count` in the summary, so treat `applicable_available_count` as a server
+signal with an undocumented threshold. Missing fields mean unknown.
+
+Read `~/.local/state/agent-usage/codex.json` for top-level `available_count`,
+`applicable_available_count`, `expires_at`, `weekly_used_percent`, `reset_at`, `fetched_at`
+(Unix seconds for times) and `signal`. Check freshness before planning. With a reset
+available, `redeem now` takes priority when applicable or at least 95% used with over
+24 hours left. Below elapsed weekly pace gives `route more work to Codex`. Otherwise
+`nothing to do`. Textfile gauges live in
+`~/.local/share/node_exporter/textfile/agent_usage_codex.prom`.
+
+On fresh samples Waybar syncs Fulcrum calendar changes, recording the last successful
+sync in `calendar.json` beside the quota cache. The existing deadline moves to expiry
+with 24h and 2h alerts. Separate phone events cover Monday 09:00 local in expiry week
+and the transition to redeem now. Zero available closes them. Scheduled alerts work
+without Waybar, but adapting or cancelling requires a fresh sample and phone sync.
+Run `python -B -m pytest -q tests/agent_cost_report_test.py` for offline tests.
+
 **Why not the rollouts any more:** Codex logs `rate_limits` into `~/.codex/sessions/**.jsonl` only when
 it makes a request. On Oct 22 the newest block was 127 h old from a window that had reset that morning,
 so the row drew a dead window (14 % used, 100 % elapsed), and a rollout created without a request (the
