@@ -1,0 +1,12 @@
+[Unit]
+Description=Hold free 2 MiB blocks so new GPU contexts (terminals) find one on fragmented memory
+
+[Service]
+ExecStart=%h/git/dotfiles/scripts/gpu-block-reserve daemon
+Restart=on-failure
+RestartSec=30
+Nice=10
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Hold free 2 MiB blocks for new GPU contexts on a fragmented GB10 (unified memory).
+
+A new GPU context needs one physically contiguous block (>= 2 MiB); on a fragmented host there is
+none, and new terminals crash. This daemon holds locked 2 MiB huge pages and frees some when a
+launcher asks, so the driver finds a block right then. Refill: try one block now and then; below
+LOW, run drop-caches (at most every DROP_EVERY s), which frees enough cache to collect again.
+
+usage: gpu-block-reserve daemon | release N | status"""
+import ctypes, mmap, os, select, socket, subprocess, sys, time
+
+TARGET, LOW, DROP_EVERY, H = 64, 24, 1800, 2 << 20
+SOCK = os.path.join(os.environ['XDG_RUNTIME_DIR'], 'gpu-block-reserve.sock')
+
+
+def client(msg):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(3)
+    s.connect(SOCK)
+    s.sendall(msg.encode() + b'\n')
+    print(s.recv(200).decode().strip())
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def daemon():
+    libc = ctypes.CDLL(None, use_errno=True)
+    m = mmap.mmap(-1, (TARGET + 1) * H, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    base = (ctypes.addressof(ctypes.c_char.from_buffer(m)) + H - 1) & ~(H - 1)
+    if libc.madvise(ctypes.c_void_p(base), ctypes.c_size_t(TARGET * H), 14):  # MADV_HUGEPAGE
+        raise OSError(ctypes.get_errno(), 'madvise HUGEPAGE')
+    vec = (ctypes.c_ubyte * 512)()
+    held, pause_until, burst_until, drop = [], 0.0, 0.0, None
+    last_drop = time.time() - DROP_EVERY + 300  # a restart does not drop caches at once
+
+    def call(name, *args):
+        if getattr(libc, name)(*[ctypes.c_void_p(a) if i == 0 else ctypes.c_size_t(a) for i, a in enumerate(args)]):
+            raise OSError(ctypes.get_errno(), name)
+
+    def try_one():
+        slot = next(i for i in range(TARGET) if i not in held)
+        p = base + slot * H
+        ctypes.memset(p, 1, 1)
+        call('mincore', p, H, ctypes.addressof(vec))
+        if all(b & 1 for b in vec):  # a 4 KiB fallback leaves the other 511 pages absent
+            call('mlock', p, H)
+            held.append(slot)
+            return True
+        call('madvise', p, H, 4)  # MADV_DONTNEED
+        return False
+
+    def release(n):
+        for _ in range(min(n, len(held))):
+            p = base + held.pop() * H
+            call('munlock', p, H)
+            call('madvise', p, H, 4)
+        return f'held {len(held)}'
+
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(SOCK)
+    srv.listen(8)
+    srv.settimeout(0)
+    log(f'start: target {TARGET}, low {LOW}')
+    while True:
+        now = time.time()
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(2)
+                cmd = conn.recv(100).decode().split()
+                if cmd[:1] == ['release']:
+                    reply = release(int(cmd[1]))
+                    pause_until = now + 10
+                    log(f'release {cmd[1]} on request: {reply}')
+                else:
+                    reply = f'held {len(held)} last_drop {int(now - last_drop)}s ago'
+                conn.sendall(reply.encode() + b'\n')
+        except BlockingIOError:
+            pass
+        if len(held) < LOW and now - last_drop > DROP_EVERY and now > pause_until:
+            drop = subprocess.Popen(['sudo', '-n', '/usr/local/bin/drop-caches'])  # seconds; requests keep flowing
+            last_drop = now
+            log(f'held {len(held)} < {LOW}: drop-caches started')
+        if drop and drop.poll() is not None:
+            log(f'drop-caches rc {drop.returncode}')
+            drop, burst_until = None, now + 60
+        if len(held) < TARGET and now > pause_until:
+            n0 = len(held)
+            for _ in range(10 if now < burst_until else 1):
+                if len(held) == TARGET or not try_one() and now >= burst_until:
+                    break
+            if len(held) != n0:
+                log(f'collected {len(held) - n0}: held {len(held)}')
+        select.select([srv], [], [], 0.02 if now < burst_until else 2)  # wake at once on a request
+
+
+if __name__ == '__main__':
+    a = sys.argv[1:]
+    if a == ['daemon']:
+        daemon()
+    elif a[:1] == ['release'] and len(a) == 2:
+        client(f'release {int(a[1])}')
+    elif a == ['status']:
+        client('status')
+    else:
+        sys.exit(__doc__)
