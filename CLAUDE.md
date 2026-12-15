@@ -565,8 +565,17 @@ outputs → mouse hits invisible walls (stuck at x=3888 mid-Dell; absolute
 warps worked, relative motion clamped). Fix: `cursor {
 no_hardware_cursors = true }` in hyprland.conf (SW cursor, negligible cost).
 
-Active module is **`spark.sh <host>`** for all bars (`custom/spark1|2|3` and
-`custom/nas`). The `spark1.sh`/`spark2.sh`/`spark3.sh` symlinks are legacy/unused.
+**Since Dec 15 2026 the spark rows run `waybar/spark-row.py <host>`** (one long-lived process per row, no
+`interval`: it prints a line per second; `restart-interval` 2). spark.sh forked ~70 processes per row per second
+(~0.3 of spark-1's cores for three rows); spark-row.py costs ~0.005 core per row. `spark-probe.py` = spark.sh's
+`cmd` for a host without bcachefs, read from /proc, /sys and NVML (remote: run over ONE long-lived ssh, `--loop`,
+a block per second; a silent ssh is restarted after 5 s). The rendering is a port of spark.sh's non-NAS path and
+writes the same `/tmp/spark_<host>` cache, so `spark.sh` can take a row back by editing the private config.
+**Any change to spark.sh's spark-row rendering must be made in spark-row.py too:** `tests/spark_row_test.py`
+runs both on the same probe/cache/clock/PDU/watchdog inputs and compares byte for byte.
+`custom/nas` still runs **`spark.sh nas`** (5 s). The `spark1.sh`/`spark2.sh`/`spark3.sh` symlinks are legacy/unused.
+Rest of waybar's ~31 % of a core (Dec 15): memrow.py spark-1 ~10 % (nvidia-smi -q -x 0.18 s + the /proc walk),
+the other three memrows 6 %, vllm.py 3.5 %, spark.sh nas 2.6 %, temp.sh 2 %; waybar itself 3 %.
 `spark.sh` parses a fixed positional cache at `/tmp/spark_<host>` (**41
 fields on the NAS since Aug 31** — appended `devs` = per-bcachefs-device
 `label:reads:writes:sec_rd:sec_wr:io_ticks:fill%:lat_us:temp_mC` packed
