@@ -196,8 +196,9 @@ def show(rgb):
     tmp = OUT + ".tmp.png"
     Image.fromarray((rgb * 255.0 + 0.5).astype(np.uint8)).save(tmp, compress_level=1)
     os.replace(tmp, OUT)
-    subprocess.run([SWWW, "img", OUT, "--resize", "crop", "--transition-type", "fade", "--transition-duration", "2"],
-                   check=True)
+    # No animation (Dec 15 2026): a minute's change is tiny since the parts glide (Dec 12), and swww's 2 s fade blended
+    # three 4K outputs on the CPU: ~1.2 s of CPU a minute, swww-daemon's 0.2-0.25 cores.
+    subprocess.run([SWWW, "img", OUT, "--resize", "crop", "--transition-type", "none"], check=True)
 
 
 def shown():
