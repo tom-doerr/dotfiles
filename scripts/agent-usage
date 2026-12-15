@@ -89,6 +89,7 @@ def claude_entries(payload: dict) -> list[dict]:
             continue  # an unknown limit kind is skipped, not guessed at
         entries.append({
             "label": label,
+            "kind": kind,
             "percent": lim.get("percent", 0),
             "severity": lim.get("severity", "normal"),
             "resets_at": lim.get("resets_at"),
@@ -160,9 +161,12 @@ def pace_colour(entry: dict, elapsed: int) -> str | None:
     if elapsed < 5:
         return None
     projected = entry["percent"] / elapsed * 100
-    if projected > 150:
+    # A ratio alone cries wolf early in a window (14 % used at 6 % elapsed = "233 %"),
+    # so it also needs an absolute lead of used over elapsed (user, Dec 15).
+    ahead = entry["percent"] - elapsed
+    if projected > 150 and ahead >= 25:
         return COL_CRIT
-    if projected > 100:
+    if projected > 100 and ahead >= 10:
         return COL_WARN
     return COL_OK
 
@@ -225,6 +229,9 @@ def time_segment(entry: dict, width: int = 10) -> str:
     shortened."""
     if entry["percent"] is None:
         return no_data_segment(entry, width)
+    if entry.get("kind") == "weekly_scoped":
+        # Same week as the 7d bar next to it (user, Dec 15): blank, same width.
+        return " " * (len(entry["label"]) + 1 + width + 4)
     elapsed = elapsed_percent(entry)
     label = f"<span color='{COL_DIM}'>{entry['label']}</span>"
     if elapsed is None:
@@ -327,7 +334,7 @@ def main() -> int:
         tip.append(line)
     tip.append("\nTop row = window elapsed, bottom row = quota used; usage bar shorter means")
     tip.append("you are under pace. Usage-bar colour: white on track, yellow = >100% of quota")
-    tip.append("projected at reset, red = >150% projected or >=90% already used.")
+    tip.append("projected and >=10 pts ahead of the clock, red = >150% and >=25 pts ahead, or >=90% used.")
     tip.append("Claude: live from /api/oauth/usage (same source as /usage).")
     tip.append("Codex: live from chatgpt.com/backend-api/wham/usage (the Codex client's own source).")
     tip += [html.escape(p, quote=False) for p in problems]  # error bodies can hold markup
