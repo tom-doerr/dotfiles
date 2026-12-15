@@ -546,8 +546,13 @@ without the symlink the workspaces/window modules silently get NO data.
 Scripts PRIVATE in `~/git/private/waybar/` (symlinked into `~/.config/waybar/`); only their CSS is here
 (`#custom-spark1mem` … `#custom-nasmem`, `#custom-vllm`: same `padding: 0 8px` as the device rows).
 - **One memory row right below each device row** (`memrow.py HOST`, 5 s): what holds how much RESIDENT RAM
-  (cgroup `anon + shmem`; swapped-out pages do not count, user) plus GPU memory (`nvidia-smi -q -x` per
-  process), per container / service / program, biggest first. GB10 GPU memory is in no cgroup or RSS counter,
+  (cgroup `anon + shmem`; swapped-out pages do not count, user) plus GPU memory (NVML per process; was
+  `nvidia-smi -q -x` until Dec 15, same pids and MiB), per container / service / program, biggest first.
+  **Long-lived since Dec 15:** no `interval`; `memcollect.py --loop 5` runs ONCE per host (over one ssh, under
+  `flock -w 8`) and memrow.py renders each line; no line within 5 + timeout s = the red no-data row.
+  `memrow.py` is symlinked into `~/.config/waybar/`, so an edit reaches the RUNNING bar at its next restart of the
+  module: a long-lived script under a config that still has `interval` piles up (hit Dec 15). Test:
+  `python3 ~/git/private/waybar/memrow_test.py` (byte-identical to the one-shot d467060 rendering). GB10 GPU memory is in no cgroup or RSS counter,
   so it is added. Dim pseudo-entries `kernel`, `zswap`, `reserve` (what MemAvailable holds back), `other`
   make the row add up to MemTotal − MemAvailable, the MEM bar's figure. Full method + numbers:
   `~/claude-notes/hyprland-desktop.md` 2026-12-01.
@@ -574,8 +579,8 @@ writes the same `/tmp/spark_<host>` cache, so `spark.sh` can take a row back by 
 **Any change to spark.sh's spark-row rendering must be made in spark-row.py too:** `tests/spark_row_test.py`
 runs both on the same probe/cache/clock/PDU/watchdog inputs and compares byte for byte.
 `custom/nas` still runs **`spark.sh nas`** (5 s). The `spark1.sh`/`spark2.sh`/`spark3.sh` symlinks are legacy/unused.
-Rest of waybar's ~31 % of a core (Dec 15): memrow.py spark-1 ~10 % (nvidia-smi -q -x 0.18 s + the /proc walk),
-the other three memrows 6 %, vllm.py 3.5 %, spark.sh nas 2.6 %, temp.sh 2 %; waybar itself 3 %.
+Waybar total ~18 % of a core after the memory rows went long-lived too (Dec 15; was 64 % that morning): spark-1's
+memory collector 2.2 % (its /proc walk), vllm.py 3.5 %, spark.sh nas 2.6 %, temp.sh 2 %, waybar itself 3 %.
 `spark.sh` parses a fixed positional cache at `/tmp/spark_<host>` (**41
 fields on the NAS since Aug 31** — appended `devs` = per-bcachefs-device
 `label:reads:writes:sec_rd:sec_wr:io_ticks:fill%:lat_us:temp_mC` packed
