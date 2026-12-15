@@ -171,13 +171,14 @@ def pace_colour(entry: dict, elapsed: int) -> str | None:
 
 
 def colour(entry: dict) -> str | None:
-    """Colour means "close to the limit", not "in use" — at 50% a yellow bar all
-    week is noise. The server's own severity still wins when it escalates."""
+    """The USAGE bar carries the warning (user, Dec 15: usage is the critical value,
+    not elapsed time): red at >=90 % used or a critical server severity, else the
+    projection at reset (yellow >100 %, red >150 %). On track = no colour (white)."""
     if entry["percent"] >= 90 or entry["severity"] == "critical":
         return COL_CRIT
-    if entry["percent"] >= 70 or entry["severity"] == "warning":
-        return COL_WARN
-    return None
+    elapsed = elapsed_percent(entry)
+    pace = pace_colour(entry, elapsed) if elapsed is not None else None
+    return None if pace == COL_OK else pace
 
 
 def filled_cells(percent: int, width: int = 10) -> int:
@@ -229,8 +230,8 @@ def time_segment(entry: dict, width: int = 10) -> str:
     if elapsed is None:
         return f"{label} <span color='{COL_DIM}'>{'?' * width}   ?</span>"
     n = filled_cells(elapsed, width)
-    col = pace_colour(entry, elapsed) or COL_DIM
-    body = f"<span color='{col}'>{FILL * n}</span><span color='{COL_DIM}'>{EMPTY * (width - n)}</span>"
+    # Plain (white): elapsed time is only the reference; the usage bar carries the colour.
+    body = f"{FILL * n}<span color='{COL_DIM}'>{EMPTY * (width - n)}</span>"
     return f"{label} {body}<span color='{COL_DIM}'>{elapsed:>3}%</span>"
 
 
@@ -324,9 +325,9 @@ def main() -> int:
             pace = f", {e['percent'] / elapsed * 100:.0f}% of quota projected at reset" if elapsed >= 5 else ""
             line += f"\n    {elapsed}% of the window elapsed{pace}"
         tip.append(line)
-    tip.append("\nTop row = quota used, bottom row = window elapsed; bottom bar longer means")
-    tip.append("you are under pace. Bottom-bar colour is the projection: green on track,")
-    tip.append("yellow >100%, red >150% of quota by reset.")
+    tip.append("\nTop row = window elapsed, bottom row = quota used; usage bar shorter means")
+    tip.append("you are under pace. Usage-bar colour: white on track, yellow = >100% of quota")
+    tip.append("projected at reset, red = >150% projected or >=90% already used.")
     tip.append("Claude: live from /api/oauth/usage (same source as /usage).")
     tip.append("Codex: live from chatgpt.com/backend-api/wham/usage (the Codex client's own source).")
     tip += [html.escape(p, quote=False) for p in problems]  # error bodies can hold markup

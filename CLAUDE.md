@@ -894,6 +894,10 @@ pace row REPEATS the label (dimmed) instead of shortening it, pads an unknown wi
 length, for the no-data segment too. Pace-row COLOUR is the projection at reset (green ≤100 %,
 yellow >100 %, red >150 %), and it stays neutral below 5 % elapsed because 3 % used at 2 % elapsed
 is not "150 %".
+**Dec 15 2026 (user): rows SWAPPED and colour MOVED.** Top bar `agents` now draws `--row time` (elapsed,
+plain white), bottom bar `agentpace` draws usage (private config execs swapped). The USAGE bar carries the colour:
+white on track, yellow = >100 % projected at reset, red = >150 % projected or >=90 % used / server critical.
+The old >=70 % proximity yellow is gone (it read as unexplained). Bar/unit names kept to avoid CSS churn.
 **Caching: one fetch per SOURCE shared by both rows, `~/.local/state/agent-usage/{claude,codex}.json`**
 (usage row refetches when older than 240 s, pace row rides it up to `--max-age 900`).
 **★ A failed fetch shows a red `CC no data 12m` / `CDX no data 12m` segment (minutes since the last good
