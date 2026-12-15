@@ -354,7 +354,10 @@ if [[ "$host" == "nas" && "${devs:-}" == *:* && "${pdevs:-}" == *:* ]]; then
       L=L sprintf("  %s %s", k, fl(v))
       U=U sprintf("  %s %3d%%", k, (uc[k]?us[k]/uc[k]:0)+0.5)
     }
-    B=B "MB \xe2\x94\x82"; I=I " \xe2\x94\x82"; L=L " \xe2\x94\x82"; U=U " \xe2\x94\x82"
+    # miss (Dec 15 2026, user) = share of data reads that the NVMe cache did not serve: HDD reads /
+    # (HDD + FIKWOT reads) this cycle. The Lexars and the Optane are left out (their reads are btree). On the UTIL row: the IOPS row is full.
+    ms=""; if(("hdd" in seen) && ("fi" in dr) && tr["hdd"]+dr["fi"]>=1) ms=sprintf("  miss %2d%%", 100*tr["hdd"]/(tr["hdd"]+dr["fi"])+0.5)
+    B=B "MB \xe2\x94\x82"; I=I " \xe2\x94\x82"; L=L " \xe2\x94\x82"; U=U ms " \xe2\x94\x82"
     # all HDDs are the same 25.5T model: their size is printed once, not seven times (row width)
     hsz=-1; for(i=1;i<=cnt;i++){t=order[i]; if(dg[t]=="hdd"){ if(dsz[t]<0){hsz=-1; break}; if(hsz<0||dsz[t]<hsz) hsz=dsz[t] } }
     O=O sprintf("  hdd %s", hs(hsz))
