@@ -1,0 +1,4 @@
+/* hypr-keys-help's wofi: Ctrl+W deletes the word before the cursor (user, Dec 18 2026). GTK3 reads key
+   bindings from CSS; delete-from-cursor (word-ends, -1) is what GTK's own Ctrl+BackSpace does. */
+@binding-set word-kill { bind "<Control>w" { "delete-from-cursor" (word-ends, -1) }; }
+entry { -gtk-key-bindings: word-kill; }

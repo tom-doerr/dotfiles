@@ -184,7 +184,8 @@ def main() -> int:
         return 0
     lines = "\n".join(f"<tt><b>{html.escape(c.ljust(width))}</b>  {html.escape(t)}</tt>" for c, t in table)
     subprocess.run(["wofi", "--dmenu", "--allow-markup", "--insensitive", "--prompt", "Hyprland keys (type to filter)",
-                    "--width", "70%", "--height", "70%", "--cache-file", "/dev/null"],
+                    "--width", "70%", "--height", "70%", "--cache-file", "/dev/null",
+                    "--style", os.path.join(os.path.dirname(os.path.realpath(__file__)), "hypr-keys-help.css")],
                    input=lines, text=True)
     return 0
 
