@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Super+? (and Super+/): every Hyprland key binding in a searchable wofi list (user, Dec 18 2026: "a help menu that
+shows me all the hyprland mappings").
+
+The list is read from the RUNNING compositor (`hyprctl binds -j`), so it also shows binds added at runtime with
+`hyprctl keyword bind` and never goes stale against hyprland.conf. A bind's text is the `# comment` at the end of its
+line in hyprland.conf when it has one, else a readable form of its dispatcher. Typing filters; Enter or Esc closes
+(nothing is run).
+
+    hypr-keys-help           show the list
+    hypr-keys-help --print   print it to stdout (for a terminal, or to check the output)
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+CONF = Path.home() / ".config/hypr/hyprland.conf"
+# Hyprland's modmask bits, in the order a combo is written.
+MODS = [(64, "Super"), (4, "Ctrl"), (8, "Alt"), (1, "Shift")]
+# Raw keycodes (evdev + 8) bound with code:N: what the key is.
+CODES = {191: "F13 (Voyager left thumb)", 192: "F14 hold (Voyager right thumb)",
+         193: "F15 (Voyager bottom corners)", 61: "/"}
+MOUSE = {"mouse:272": "left drag", "mouse:273": "right drag", "mouse_down": "wheel down", "mouse_up": "wheel up"}
+DIRS = {"l": "left", "r": "right", "u": "up", "d": "down"}
+# exec commands without a trailing comment: what they do, by the command's file name and first argument.
+EXEC_TEXT = {
+    "ghostty-protected": "terminal",
+    "hypr-screenshot region": "screenshot: region", "hypr-screenshot full": "screenshot: whole screen",
+    "hypr-screenshot window": "screenshot: window",
+    "hypr-screenrec region": "screen recording: region", "hypr-screenrec full": "screen recording: whole screen",
+    "hypr-screenrec window": "screen recording: window",
+    "screenshot-upscale": "2x AI upscale of the newest screenshot into the clipboard",
+    "claude-voice-ptt down": "Claude voice: push to talk (hold)", "claude-voice-ptt up": "Claude voice: release = send",
+    "claude-voice-ptt toggle": "Claude voice: tap start / stop",
+    "swaylock": "lock the screen", "nautilus": "file manager", "wofi": "app launcher",
+    "span-toggle": "span the window across the monitors (toggle)",
+    "hypr-keys-help": "this list of key bindings",
+    "wpctl": "volume / mute", "brightnessctl": "brightness", "playerctl": "media control",
+}
+
+
+def hyprctl_binds() -> list[dict]:
+    out = subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=5, check=True).stdout
+    return json.loads(out)
+
+
+def conf_comments(path: Path = CONF) -> dict[tuple[int, str, str], str]:
+    """(modmask, key lowercased, submap) -> the line's trailing comment, for every bind line that has one."""
+    out: dict[tuple[int, str, str], str] = {}
+    variables: dict[str, str] = {}
+    submap = ""
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        m = re.match(r"^\$(\w+)\s*=\s*([^#]*)", line)
+        if m:
+            variables[m.group(1)] = m.group(2).strip()
+            continue
+        m = re.match(r"^submap\s*=\s*(\S+)", line)
+        if m:
+            submap = "" if m.group(1) == "reset" else m.group(1)
+            continue
+        m = re.match(r"^bind\w*\s*=\s*([^,]*),\s*([^,]+),[^#]*#\s*(.+)$", line)
+        if not m:
+            continue
+        mods = re.sub(r"\$(\w+)", lambda v: variables.get(v.group(1), ""), m.group(1)).upper()
+        mask = sum(bit for bit, name in [(64, "SUPER"), (4, "CTRL"), (8, "ALT"), (1, "SHIFT")]
+                   if re.search(rf"\b{name}\b", mods))
+        out[(mask, m.group(2).strip().lower(), submap)] = m.group(3).strip()
+    return out
+
+
+def combo(b: dict) -> str:
+    key = b["key"]
+    if b.get("keycode"):
+        key = CODES.get(b["keycode"], f"code:{b['keycode']}")
+    key = MOUSE.get(key, key)
+    if len(key) == 1:
+        key = key.upper()
+    parts = [name for bit, name in MODS if b["modmask"] & bit] + [key]
+    text = "+".join(parts) + (" release" if b.get("release") else "")
+    if b.get("submap"):
+        text = f"[{b['submap']}] {text}"
+    return text
+
+
+def action(b: dict) -> str:
+    d, arg = b["dispatcher"], (b.get("arg") or "").strip()
+    if d == "exec":
+        try:
+            words = shlex.split(arg.split("||")[-1])
+        except ValueError:
+            words = arg.split()
+        name = os.path.basename(words[0]) if words else arg
+        for k in (f"{name} {words[1]}" if len(words) > 1 else "", name):
+            if k and k in EXEC_TEXT:
+                return EXEC_TEXT[k]
+        return f"run {name} {' '.join(words[1:3])}".strip()
+    if d == "workspace":
+        return {"e+1": "next workspace", "e-1": "previous workspace"}.get(arg, f"workspace {arg}")
+    if d in ("movetoworkspace", "movetoworkspacesilent"):
+        return f"move window to workspace {arg}"
+    if d == "movefocus":
+        return f"focus {DIRS.get(arg, arg)}"
+    if d == "movewindow":
+        return f"move window {DIRS.get(arg, arg)}" if arg else "move window (drag)"
+    if d == "movewindoworgroup":
+        return f"move window / group {DIRS.get(arg, arg)}"
+    if d == "resizewindow":
+        return "resize window (drag)"
+    if d == "resizeactive":
+        return f"resize by {arg}"
+    if d == "global":
+        return {"hyprmeta:pick": "hyprmeta: pick a meta workspace",
+                "hyprmeta:pick-move": "hyprmeta: move the window to a meta workspace",
+                "hyprmeta:pick-move-follow": "hyprmeta: move the window there and follow"}.get(arg, f"global {arg}")
+    if d == "submap":
+        return "leave the submap" if arg == "reset" else f"enter submap '{arg}'"
+    if d == "mouse":
+        return {"movewindow": "move window (drag)", "resizewindow": "resize window (drag)"}.get(arg, f"mouse {arg}")
+    if d == "togglesplit":
+        return "toggle the split direction"
+    if d == "killactive":
+        return "close the window"
+    if d == "fullscreen":
+        return {"0": "fullscreen", "1": "maximize"}.get(arg, f"fullscreen {arg}")
+    if d == "togglefloating":
+        return "float / tile the window"
+    if d == "togglespecialworkspace":
+        return f"show / hide scratchpad '{arg}'"
+    if d == "focuscurrentorlast":
+        return "back to the previous window"
+    return f"{d} {arg}".strip()
+
+
+def rows(binds: list[dict], comments: dict) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    pending: list[dict] = []  # a run of workspace-number binds, folded into one row
+
+    def flush():
+        if not pending:
+            return
+        first, last = pending[0], pending[-1]
+        if len(pending) == 1:
+            out.append((combo(first), action(first)))
+        else:
+            verb = action(first).rsplit(" ", 1)[0]
+            out.append((f"{combo(first)}..{last['key']}", f"{verb} {first['arg']}..{last['arg']}"))
+        pending.clear()
+
+    for b in binds:
+        numbered = b["dispatcher"] in ("workspace", "movetoworkspace") and b["key"].isdigit() and b["arg"].isdigit()
+        if numbered and (not pending or (pending[0]["modmask"], pending[0]["dispatcher"]) ==
+                         (b["modmask"], b["dispatcher"])):
+            pending.append(b)
+            continue
+        flush()
+        if numbered:
+            pending.append(b)
+            continue
+        if b.get("description"):
+            text = b["description"]
+        else:
+            key = (b["modmask"], (f"code:{b['keycode']}" if b.get("keycode") else b["key"]).lower(),
+                   b.get("submap", ""))
+            comment = comments.get(key, "")
+            text = comment if " " in comment else action(b)  # a one-word comment ("# dwindle") says less
+        out.append((combo(b), text))
+    flush()
+    return out
+
+
+def main() -> int:
+    table = rows(hyprctl_binds(), conf_comments())
+    width = max(len(c) for c, _ in table)
+    if "--print" in sys.argv[1:]:
+        print("\n".join(f"{c:<{width}}  {t}" for c, t in table))
+        return 0
+    lines = "\n".join(f"<tt><b>{html.escape(c.ljust(width))}</b>  {html.escape(t)}</tt>" for c, t in table)
+    subprocess.run(["wofi", "--dmenu", "--allow-markup", "--insensitive", "--prompt", "Hyprland keys (type to filter)",
+                    "--width", "70%", "--height", "70%", "--cache-file", "/dev/null"],
+                   input=lines, text=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # run from a key bind: no terminal sees the traceback, so show the error, then re-raise
+        subprocess.run(["notify-send", "-u", "critical", "hypr-keys-help failed", f"{type(exc).__name__}: {exc}"])
+        raise
