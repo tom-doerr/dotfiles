@@ -278,6 +278,429 @@ class SparkPduWatchdogTest(unittest.TestCase):
         )
         self.assertEqual(loaded.hosts["spark-2"].cycle_history, [])
 
+    def test_hung_cycle_history_round_trips_in_state(self):
+        state = WATCHDOG.WatchdogState()
+        state.hosts["spark-3"].hung_cycle_history = [300.0]
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "state.json"
+            WATCHDOG.save_state(state, path)
+            loaded = WATCHDOG.load_state(path)
+        self.assertEqual(loaded.hosts["spark-3"].hung_cycle_history, [300.0])
+
+
+# Fake values only (documentation address ranges, example names): this repo is public.
+HUNG_FIXTURE = {
+    "unreachable_seconds": 900,
+    "min_cycle_interval_seconds": 3600,
+    "witness_retry_seconds": 300,
+    "max_observation_gap_seconds": 90,
+    "witness_ssh": ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "witness"],
+    "prometheus_url": "http://prometheus.example:9090/api/v1/query",
+    "ntfy_url": "http://ntfy.example/topic",
+    "maintenance_file": "/nonexistent/maintenance.tsv",
+    "hosts": {
+        "spark-2": {
+            "paths": {"wire": "198.51.100.2", "rdma-a": "198.51.100.12",
+                      "tailscale": "203.0.113.2"},
+            "witness_addresses": {"lan": "198.51.100.2", "tailscale": "203.0.113.2"},
+            "prometheus_instance": "node-b.example:9100",
+        },
+        "spark-3": {
+            "paths": {"wire": "198.51.100.3", "tailscale": "203.0.113.3"},
+            "witness_addresses": {"tailscale": "203.0.113.3"},
+            "prometheus_instance": "node-c.example:9100",
+        },
+    },
+}
+
+HUNG_SAMPLE = WATCHDOG.OutletSample(3, "Outlet3", 1, 75.0)
+SILENT = WATCHDOG.WitnessResult(False, "fake witness: silent")
+
+
+def write_config(directory, body):
+    path = Path(directory) / "hung.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+class HungDecisionTest(unittest.TestCase):
+    def setUp(self):
+        self.settings = WATCHDOG.Settings()
+        with TemporaryDirectory() as tmp:
+            self.config = WATCHDOG.load_hung_config(write_config(tmp, HUNG_FIXTURE))
+        self.target = WATCHDOG.TARGET_BY_HOST["spark-3"]
+        self.state = WATCHDOG.WatchdogState()
+        self.witness_calls = []
+
+    def witness(self, result=SILENT):
+        def ask(host):
+            self.witness_calls.append(host)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return ask
+
+    def decide(self, now, paths_down=True, sample=HUNG_SAMPLE, witness=None,
+               maintenance=lambda host, at: None):
+        return WATCHDOG.decide_hung(
+            self.target, sample, paths_down, self.state, self.settings,
+            self.config, now, witness or self.witness(), maintenance,
+        )
+
+    def run_until(self, end, start=10_000.0, step=15.0, **kwargs):
+        """Observe every `step` seconds from start to end; return the last decision."""
+        now = start
+        decision = None
+        while now <= end:
+            decision = self.decide(now, **kwargs)
+            now += step
+        return decision
+
+    def test_cycles_only_after_fifteen_minutes_of_silence(self):
+        before = self.run_until(10_000 + 885)
+        self.assertFalse(before.cycle)
+        self.assertEqual(self.witness_calls, [])  # witness asked only at the end
+        after = self.decide(10_000 + 900)
+        self.assertTrue(after.cycle, after.reason)
+        self.assertIn("witness agrees", after.reason)
+        self.assertEqual(self.witness_calls, ["spark-3"])
+
+    def test_any_answering_path_resets_the_clock(self):
+        self.run_until(10_000 + 600)
+        answered = self.decide(10_000 + 615, paths_down=False)
+        self.assertFalse(answered.cycle)
+        self.assertIsNone(self.state.hung["spark-3"].since)
+        later = self.run_until(10_000 + 1200, start=10_000 + 630)
+        self.assertFalse(later.cycle)  # only 570 s of silence since the answer
+
+    def test_observation_gap_restarts_the_clock(self):
+        self.run_until(10_000 + 300)
+        decision = self.decide(10_000 + 1000)  # 700 s without an observation
+        self.assertFalse(decision.cycle)
+        self.assertEqual(self.state.hung["spark-3"].since, 10_000 + 1000)
+
+    def test_power_at_or_below_down_threshold_is_not_hung(self):
+        low = WATCHDOG.OutletSample(3, "Outlet3", 1, 5.0)
+        decision = self.run_until(10_000 + 1200, sample=low)
+        self.assertFalse(decision.cycle)
+        self.assertIn("not above the down threshold", decision.reason)
+
+    def test_outlet_off_or_missing_or_mismatched_is_not_hung(self):
+        for sample in (
+            WATCHDOG.OutletSample(3, "Outlet3", 0, 75.0),
+            None,
+            WATCHDOG.OutletSample(2, "Outlet2", 1, 75.0),
+        ):
+            self.state = WATCHDOG.WatchdogState()
+            self.assertFalse(self.run_until(10_000 + 1200, sample=sample).cycle)
+
+    def test_reachable_witness_blocks_the_cycle(self):
+        reachable = WATCHDOG.WitnessResult(True, "fake NAS ping answered")
+        decision = self.run_until(10_000 + 900, witness=self.witness(reachable))
+        self.assertFalse(decision.cycle)
+        self.assertEqual(decision.blocked_kind, "witness-reachable")
+
+    def test_unavailable_witness_blocks_the_cycle(self):
+        for error in (WATCHDOG.WitnessError("ssh failed"), OSError("no ssh")):
+            self.state = WATCHDOG.WatchdogState()
+            decision = self.run_until(10_000 + 900, witness=self.witness(error))
+            self.assertFalse(decision.cycle)
+            self.assertEqual(decision.blocked_kind, "witness-unavailable")
+
+    def test_witness_is_not_asked_again_before_the_retry_interval(self):
+        reachable = WATCHDOG.WitnessResult(True, "fake")
+        self.run_until(10_000 + 1180, witness=self.witness(reachable))
+        self.assertEqual(len(self.witness_calls), 1)
+        self.run_until(10_000 + 1210, start=10_000 + 1195, witness=self.witness(reachable))
+        self.assertEqual(len(self.witness_calls), 2)
+
+    def test_open_maintenance_window_blocks_the_cycle(self):
+        decision = self.run_until(
+            10_000 + 900, maintenance=lambda host, at: "window for the test"
+        )
+        self.assertFalse(decision.cycle)
+        self.assertEqual(decision.blocked_kind, "maintenance")
+        self.assertEqual(self.witness_calls, [])
+
+    def test_unreadable_maintenance_file_blocks_the_cycle(self):
+        def broken(host, at):
+            raise OSError("missing")
+        decision = self.run_until(10_000 + 900, maintenance=broken)
+        self.assertFalse(decision.cycle)
+        self.assertEqual(decision.blocked_kind, "maintenance-error")
+
+    def test_one_hung_cycle_per_host_per_hour(self):
+        host = self.state.hosts["spark-3"]
+        host.hung_cycle_history = [10_000 + 900 - 3000]
+        host.last_cycle = 10_000 + 900 - 3000
+        blocked = self.run_until(10_000 + 900)
+        self.assertFalse(blocked.cycle)
+        self.assertEqual(blocked.blocked_kind, "hourly-limit")
+        host.hung_cycle_history = [10_000 + 900 - 3700]
+        host.last_cycle = 10_000 + 900 - 3700
+        self.assertTrue(self.decide(10_000 + 915).cycle)
+
+    def test_global_gap_and_host_cooldown_still_apply(self):
+        self.state.last_any_cycle = 10_000 + 800
+        self.assertEqual(self.run_until(10_000 + 900).blocked_kind, "global-gap")
+        self.state = WATCHDOG.WatchdogState()
+        self.state.hosts["spark-3"].last_cycle = 10_000
+        self.assertEqual(self.run_until(10_000 + 900).blocked_kind, "cooldown")
+
+
+class HungSafetyAndWitnessTest(unittest.TestCase):
+    def setUp(self):
+        self.settings = WATCHDOG.Settings()
+        with TemporaryDirectory() as tmp:
+            self.config = WATCHDOG.load_hung_config(write_config(tmp, HUNG_FIXTURE))
+        self.host_cfg = self.config.hosts["spark-3"]
+
+    def assert_config_rejected(self, body):
+        with TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                WATCHDOG.load_hung_config(write_config(tmp, body))
+
+    def test_spark_one_is_never_addressable(self):
+        body = json.loads(json.dumps(HUNG_FIXTURE))
+        body["hosts"]["spark-1"] = body["hosts"]["spark-3"]
+        self.assert_config_rejected(body)
+        self.assertNotIn("spark-1", WATCHDOG.TARGET_BY_HOST)
+        self.assertEqual(WATCHDOG.ALLOWED_OUTLETS, frozenset({2, 3}))
+        forged = WATCHDOG.Target("spark-1", 1, "Outlet1")
+        with self.assertRaises(WATCHDOG.SafetyError):
+            WATCHDOG.build_reboot_command(forged)
+        with (
+            patch.object(WATCHDOG, "answering_paths") as pinged,
+            patch.object(WATCHDOG.PDU, "PduSession") as session,
+        ):
+            with self.assertRaises(WATCHDOG.SafetyError):
+                WATCHDOG.cycle_hung_target(
+                    forged, {"wire": "198.51.100.1"}, self.settings, False,
+                    lambda: None, lambda: None,
+                )
+        pinged.assert_not_called()
+        session.assert_not_called()
+        # The hung state only ever tracks the two allowlisted hosts.
+        self.assertEqual(set(WATCHDOG.WatchdogState().hung), {"spark-2", "spark-3"})
+
+    def test_config_rejects_option_like_addresses_and_unknown_keys(self):
+        body = json.loads(json.dumps(HUNG_FIXTURE))
+        body["hosts"]["spark-3"]["witness_addresses"]["x"] = "-oProxyCommand=evil"
+        self.assert_config_rejected(body)
+        body = json.loads(json.dumps(HUNG_FIXTURE))
+        body["unreachable_second"] = 60
+        self.assert_config_rejected(body)
+        body = json.loads(json.dumps(HUNG_FIXTURE))
+        body["witness_ssh"] = ["sh", "-c", "true"]
+        self.assert_config_rejected(body)
+
+    def test_prometheus_witness(self):
+        def reply(payload):
+            return lambda url: json.dumps(payload).encode()
+        def series(value):
+            return {"status": "success",
+                    "data": {"result": [{"metric": {}, "value": [1, value]}]}}
+        down = WATCHDOG.prometheus_witness(self.config, self.host_cfg, reply(series("0")))
+        self.assertFalse(down.reachable)
+        up = WATCHDOG.prometheus_witness(self.config, self.host_cfg, reply(series("1")))
+        self.assertTrue(up.reachable)
+        for bad in ({"status": "success", "data": {"result": []}},
+                    {"status": "error", "error": "bad query"}):
+            with self.assertRaises(WATCHDOG.WitnessError):
+                WATCHDOG.prometheus_witness(self.config, self.host_cfg, reply(bad))
+        def broken(url):
+            raise OSError("connection refused")
+        with self.assertRaises(WATCHDOG.WitnessError):
+            WATCHDOG.prometheus_witness(self.config, self.host_cfg, broken)
+
+    def test_nas_ping_witness(self):
+        commands = []
+        def run(codes):
+            def fake(argvs, timeout):
+                commands.extend(argvs)
+                return codes
+            return fake
+        two = self.config.hosts["spark-2"]
+        silent = WATCHDOG.nas_ping_witness(self.config, two, run([1, 1]))
+        self.assertFalse(silent.reachable)
+        self.assertEqual(
+            commands[0],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "witness",
+             "ping", "-n", "-c", "2", "-W", "2", "198.51.100.2"],
+        )
+        self.assertTrue(WATCHDOG.nas_ping_witness(self.config, two, run([1, 0])).reachable)
+        for codes in ([255, 1], [1, None], [2, 1]):
+            with self.assertRaises(WATCHDOG.WitnessError):
+                WATCHDOG.nas_ping_witness(self.config, two, run(codes))
+
+    def test_ask_witness_needs_both_signals(self):
+        silent = WATCHDOG.WitnessResult(False, "silent")
+        up = WATCHDOG.WitnessResult(True, "up")
+        cases = ((silent, silent, False), (up, silent, True), (silent, up, True))
+        for prom, ping, reachable in cases:
+            with (
+                patch.object(WATCHDOG, "prometheus_witness", return_value=prom),
+                patch.object(WATCHDOG, "nas_ping_witness", return_value=ping),
+            ):
+                result = WATCHDOG.ask_witness(self.config, "spark-3")
+            self.assertEqual(result.reachable, reachable)
+
+    def test_maintenance_windows(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maintenance.tsv"
+            path.write_text(
+                "# host|all\tfrom (local)\tto (local)\tnote\n"
+                "spark-3\t2026-12-19 18:15\t2026-12-19 18:30\tcycle\n"
+                "all\t2026-12-20 10:00\t2026-12-20 11:00\tdust\n",
+                encoding="utf-8",
+            )
+            at = lambda text: WATCHDOG.datetime.strptime(text, "%Y-%m-%d %H:%M").timestamp()
+            self.assertIn("cycle", WATCHDOG.open_maintenance_window(path, "spark-3", at("2026-12-19 18:20")))
+            self.assertIsNone(WATCHDOG.open_maintenance_window(path, "spark-2", at("2026-12-19 18:20")))
+            self.assertIsNone(WATCHDOG.open_maintenance_window(path, "spark-3", at("2026-12-19 18:31")))
+            self.assertIn("dust", WATCHDOG.open_maintenance_window(path, "spark-2", at("2026-12-20 10:30")))
+            path.write_text("spark-3\tyesterday\t2026-12-19 18:30\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                WATCHDOG.open_maintenance_window(path, "spark-3", 0)
+
+    def test_live_validation_requires_powered_outlet(self):
+        target = WATCHDOG.TARGET_BY_HOST["spark-3"]
+        row = {"outlet": 3, "pdu_name": "Outlet3", "status": True, "power_watts": 75.0}
+        self.assertEqual(WATCHDOG.validate_hung_live_outlet(target, [row], 5), 75.0)
+        for bad in (dict(row, power_watts=5.0), dict(row, status=False),
+                    dict(row, pdu_name="Outlet2")):
+            with self.assertRaises(WATCHDOG.CycleCancelled):
+                WATCHDOG.validate_hung_live_outlet(target, [bad], 5)
+        # The down path's check still refuses a powered outlet.
+        with self.assertRaises(WATCHDOG.CycleCancelled):
+            WATCHDOG.validate_live_outlet(target, [row], 5)
+
+
+class FakePdu:
+    def __init__(self, power="75"):
+        self.commands = []
+        self.power = power
+
+    def connect(self):
+        pass
+
+    def command(self, value):
+        self.commands.append(value)
+        if value == "oltsta show":
+            return f"3 Outlet3              On     0.40    {self.power}\n"
+        return "OK"
+
+    def close(self):
+        pass
+
+
+class HungControlPathTest(unittest.TestCase):
+    def setUp(self):
+        self.settings = WATCHDOG.Settings()
+        self.target = WATCHDOG.TARGET_BY_HOST["spark-3"]
+        self.paths = {"wire": "198.51.100.3", "tailscale": "203.0.113.3"}
+        self.attempts, self.successes = [], []
+
+    def cycle(self, session, answering=(), host_ping=False, dry_run=False):
+        with (
+            patch.object(WATCHDOG, "answering_paths", return_value=list(answering)),
+            patch.object(WATCHDOG, "ping_target", return_value=host_ping),
+            patch.object(WATCHDOG.PDU, "PduSession", return_value=session),
+            patch.object(WATCHDOG.PDU, "pdu_lock", return_value=nullcontext()),
+        ):
+            return WATCHDOG.cycle_hung_target(
+                self.target, self.paths, self.settings, dry_run,
+                lambda: self.attempts.append(True),
+                lambda: self.successes.append(True),
+            )
+
+    def test_sends_status_then_the_allowlisted_reboot(self):
+        session = FakePdu()
+        with self.assertLogs(WATCHDOG.LOGGER, level="WARNING"):
+            power = self.cycle(session)
+        self.assertEqual(power, 75.0)
+        self.assertEqual(session.commands, ["oltsta show", "oltctrl index 3 act reboot"])
+        self.assertEqual((self.attempts, self.successes), ([True], [True]))
+
+    def test_final_reping_answer_cancels_before_the_pdu(self):
+        for answering, host_ping in ((["tailscale"], False), ([], True)):
+            session = FakePdu()
+            with self.assertRaises(WATCHDOG.CycleCancelled):
+                self.cycle(session, answering=answering, host_ping=host_ping)
+            self.assertEqual(session.commands, [])
+        self.assertEqual(self.attempts, [])
+
+    def test_low_live_power_cancels(self):
+        session = FakePdu(power="2")
+        with self.assertRaises(WATCHDOG.CycleCancelled):
+            self.cycle(session)
+        self.assertEqual(session.commands, ["oltsta show"])
+
+    def test_dry_run_sends_no_pdu_command(self):
+        session = FakePdu()
+        with self.assertLogs(WATCHDOG.LOGGER, level="WARNING") as logs:
+            self.cycle(session, dry_run=True)
+        self.assertEqual(session.commands, ["oltsta show"])
+        self.assertEqual(self.attempts, [])
+        self.assertIn("DRY RUN hung", "\n".join(logs.output))
+
+
+class RunHungCheckTest(unittest.TestCase):
+    def setUp(self):
+        with TemporaryDirectory() as tmp:
+            self.config = WATCHDOG.load_hung_config(write_config(tmp, HUNG_FIXTURE))
+        self.settings = WATCHDOG.Settings()
+        self.state = WATCHDOG.WatchdogState()
+        self.snapshot = WATCHDOG.Snapshot(True, 0, {"spark-3": HUNG_SAMPLE})
+        self.target = WATCHDOG.TARGET_BY_HOST["spark-3"]
+
+    def check(self, now, **patches):
+        with (
+            patch.object(WATCHDOG, "answering_paths", return_value=[]),
+            patch.object(WATCHDOG, "open_maintenance_window", return_value=None),
+            patch.object(WATCHDOG, "save_state"),
+            patch.object(WATCHDOG, "notify") as notify,
+            patch.object(WATCHDOG, "cycle_hung_target", return_value=75.0) as cycle,
+            patch.object(WATCHDOG, "ask_witness", **patches),
+            self.assertLogs(WATCHDOG.LOGGER, level="INFO"),
+        ):
+            WATCHDOG.run_hung_check(
+                self.target, self.snapshot, False, self.state, self.settings,
+                self.config, now, False, True,
+            )
+        return notify, cycle
+
+    def test_cycles_and_notifies_after_the_window(self):
+        now = 10_000.0
+        while now < 10_900:
+            _, cycle = self.check(now, return_value=SILENT)
+            cycle.assert_not_called()
+            now += 15
+        notify, cycle = self.check(10_900, return_value=SILENT)
+        cycle.assert_called_once()
+        title, message = notify.call_args.args[1:3]
+        self.assertIn("power-cycled outlet 3", title)
+        self.assertIn("75 W", message)
+        self.assertIn("15 min", message)
+        self.assertIn("fake witness: silent", message)
+
+    def test_blocked_episode_notifies_once(self):
+        reachable = WATCHDOG.WitnessResult(True, "fake NAS ping answered")
+        now, notices = 10_000.0, 0
+        while now <= 10_000 + 1500:
+            notify, cycle = self.check(now, return_value=reachable)
+            cycle.assert_not_called()
+            notices += notify.call_count
+            now += 15
+        self.assertEqual(notices, 1)
+
+    def test_witness_crash_is_no_cycle(self):
+        self.state.hung["spark-3"].since = 10_000
+        self.state.hung["spark-3"].last_seen = 10_885
+        notify, cycle = self.check(10_900, side_effect=WATCHDOG.WitnessError("ssh: timeout"))
+        cycle.assert_not_called()
+        self.assertIn("witness unavailable", notify.call_args.args[2])
+
 
 if __name__ == "__main__":
     unittest.main()

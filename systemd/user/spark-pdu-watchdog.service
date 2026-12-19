@@ -11,7 +11,8 @@ Restart=always
 RestartSec=10
 Nice=10
 UMask=0077
-NoNewPrivileges=true
+# No NoNewPrivileges (Dec 19): it blocks ping's file capability cap_net_raw (unprivileged ICMP is off,
+# ping_group_range "1 0"), so every ping failed and both the down path's confirmation and hung detection were blind.
 
 [Install]
 WantedBy=default.target
