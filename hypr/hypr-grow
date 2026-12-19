@@ -1,0 +1,236 @@
+#!/usr/bin/python3 -SE
+"""hypr-grow x|y PIXELS: make the focused tiled window wider / taller on BOTH sides.
+
+`resizeactive` moves one line: the window's nearest split in the dwindle tree. This
+moves every split of that axis between the window and the root, so all windows on both
+sides give up space, each in proportion to what it has above MIN. Negative = shrink,
+the exact inverse.
+
+Hyprland does not expose the tree, so it is measured: `resizewindowpixel` on window W
+moves W's nearest split. One [[BATCH]] request does nudge / read / nudge back for every
+window of the workspace; Hyprland runs a batch without drawing in between, so nothing is
+visible. A split that is no window's nearest one (both halves are stacks) cannot be
+moved this way; the window then grows with the others.
+
+Only `resizewindowpixel` / `movewindowpixel` are ever sent.
+  --dry-run        print the plan, send only the nudges
+  --trial          apply and undo in one batch, print the sizes in between
+  --address 0x..   another window than the focused one
+"""
+import json
+import os
+import socket
+import sys
+
+MIN = 120  # px a neighbour keeps (about 5 terminal rows)
+NUDGE = 64
+
+
+def request(text):
+    path = f"{os.environ['XDG_RUNTIME_DIR']}/hypr/{os.environ['HYPRLAND_INSTANCE_SIGNATURE']}/.socket.sock"
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(5)
+        s.connect(path)
+        s.sendall(text.encode())
+        out = b""
+        while chunk := s.recv(1 << 16):
+            out += chunk
+    return out.decode(errors="replace")
+
+
+def batch(commands):
+    """One atomic request; the `j/clients` answers in it, parsed. A refused dispatch raises."""
+    replies = request("[[BATCH]]" + ";".join(commands)).split("\n\n\n")
+    if len(replies) != len(commands):
+        raise RuntimeError(f"{len(commands)} commands, {len(replies)} replies")
+    out = []
+    for cmd, reply in zip(commands, replies):
+        if cmd == "j/clients":
+            out.append(json.loads(reply, strict=False))
+        elif reply.strip() != "ok":
+            raise RuntimeError(f"{cmd}: {reply.strip()}")
+    return out
+
+
+def resize(address, axis, d):
+    return f"dispatch resizewindowpixel {d if axis == 0 else 0} {d if axis == 1 else 0},address:{address}"
+
+
+def tiled(clients, workspace):
+    """address -> [(x, y), (w, h)] of the windows that are cells of the layout."""
+    return {c["address"]: (c["at"], c["size"]) for c in clients
+            if c["workspace"]["id"] == workspace and c["mapped"] and not c["hidden"] and not c["floating"]}
+
+
+def span(rect, axis):
+    return rect[0][axis], rect[0][axis] + rect[1][axis]
+
+
+def measure(clients, workspace, axis, send):
+    """Every split of this axis that can be moved: [{handle, first, leaves, line}], where
+    `handle` is a window whose nearest split it is and `first` = the handle is before it."""
+    cells = tiled(clients, workspace)
+    pseudo = {c["address"] for c in clients if c["pseudo"]}
+    handles = [a for a in cells if a not in pseudo and cells[a][1][axis] > 9]
+    commands = []
+    for a in handles:
+        # back = -nudge must leave the requested size >= 1 even if the window just shrank
+        n = min(NUDGE, (cells[a][1][axis] - 1) // 3)
+        commands += [resize(a, axis, n), "j/clients", resize(a, axis, -n), "j/clients"]
+    states = [tiled(c, workspace) for c in send(commands)]
+    splits, before = {}, cells
+    for i, a in enumerate(handles):
+        nudged, after = states[2 * i], states[2 * i + 1]
+        if nudged.keys() != cells.keys() or after.keys() != cells.keys():
+            raise RuntimeError("the windows changed while measuring")
+        leaves = frozenset(b for b in cells if nudged[b] != before[b])
+        if leaves and leaves not in splits:
+            first = nudged[a][1][axis] > before[a][1][axis]
+            splits[leaves] = {"handle": a, "first": first, "leaves": leaves}
+        before = after
+    # A split at Hyprland's 5 % / 95 % limit does not nudge, but does move back: repair it.
+    fix = []
+    for s in splits.values():
+        d = cells[s["handle"]][1][axis] - before[s["handle"]][1][axis]
+        if abs(d) > 1:
+            fix.append(resize(s["handle"], axis, d if s["first"] else -d))
+    if fix:
+        send(fix)
+    for s in splits.values():
+        lo, hi = span(cells[s["handle"]], axis)
+        s["line"] = hi if s["first"] else lo
+    return cells, list(splits.values())
+
+
+def moves(handle, first, size, d, axis):
+    """Move a split by d px. Hyprland refuses a step that would make the handle's size
+    plus d < 1, which a handle behind the split meets while it GROWS: take several."""
+    out = []
+    while d:
+        step = max(d, -max(1, size * 3 // 4))  # a margin: `size` is rounded
+        out.append((handle, axis, step))
+        size += step if first else -step
+        d -= step
+    return out
+
+
+def plan(cells, splits, target, axis, grow):
+    """Moves [(handle, axis, d)] that make `target` `grow` px larger, outermost split first."""
+    path = sorted((s for s in splits if target in s["leaves"]), key=lambda s: -len(s["leaves"]))
+    if not path:
+        return []
+    levels = []
+    for s in path:
+        mid = {a: sum(span(cells[a], axis)) / 2 for a in s["leaves"]}
+        before = [a for a in s["leaves"] if mid[a] < s["line"]]
+        behind = [a for a in s["leaves"] if mid[a] >= s["line"]]
+        end = max(span(cells[a], axis)[1] for a in before)
+        start = min(span(cells[a], axis)[0] for a in behind)
+        gap = start - end
+        lo = min(span(cells[a], axis)[0] for a in before) - gap / 2
+        hi = max(span(cells[a], axis)[1] for a in behind) + gap / 2
+        line = (start + end) / 2
+        first = target in before
+        sibling = behind if first else before
+        size = hi - line if first else line - lo
+        smallest = min(cells[a][1][axis] for a in sibling)
+        levels.append({"split": s, "gap": gap, "box": hi - lo, "before": line - lo, "first": first,
+                       "sibling": size, "floor": size * min(1.0, (MIN + gap) / (smallest + gap))})
+    own = cells[target][1][axis] + levels[-1]["gap"]
+    # How much of the target's half the next box fills (< 1: a split we cannot move lies between).
+    inner = [lv["box"] for lv in levels[1:]] + [own]
+    fill = [n / (lv["box"] - lv["sibling"]) for lv, n in zip(levels, inner)]
+
+    def sizes(k):
+        """Each sibling's new size when its space above the floor is scaled by k; the target's."""
+        box, out = levels[0]["box"], []
+        for lv, f in zip(levels, fill):
+            s = lv["floor"] + (lv["sibling"] - lv["floor"]) * k
+            s = min(max(s, 0.05 * box), 0.95 * box)  # Hyprland's own limit
+            out.append((box, s))
+            box = (box - s) * f
+        return out, box
+
+    want = max(own + grow, min(own, MIN + levels[-1]["gap"]))
+    low, high = 0.0, 1.0
+    while sizes(high)[1] > want and high < 1e6:
+        high *= 2
+    for _ in range(60):
+        k = (low + high) / 2
+        low, high = (k, high) if sizes(k)[1] > want else (low, k)
+    out = []
+    for lv, (box, sibling) in zip(levels, sizes(high)[0]):
+        # The outer moves already scaled this box and everything in it.
+        now = lv["before"] / lv["box"] * box
+        d = round((box - sibling if lv["first"] else sibling) - now)
+        s = lv["split"]
+        size = (now if s["first"] else box - now) - lv["gap"]
+        out += moves(s["handle"], s["first"], int(size), d, axis)
+    return out
+
+
+def undo(steps, cells, splits):
+    """The inverse of `steps`, for --trial."""
+    first = {s["handle"]: s["first"] for s in splits}
+    out = []
+    for handle, axis, d in reversed(steps):
+        # the handle's size here is unknown after scaling: small steps are always accepted
+        while d:
+            step = max(-8, min(8, d))
+            out.append((handle, axis, -step))
+            d -= step
+    assert all(h in first for h, _, _ in out)
+    return out
+
+
+def main(argv, send=batch):
+    flags = {a for a in argv if a in ("--dry-run", "--trial")}
+    args = [a for a in argv if a not in flags]
+    address = None
+    if "--address" in args:
+        i = args.index("--address")
+        address = args[i + 1]
+        del args[i:i + 2]
+    axis, grow = {"x": 0, "y": 1}[args[0]], int(args[1])
+    clients = send(["j/clients"])[0]
+    target = next((c for c in clients if (c["address"] == address if address else c["focusHistoryID"] == 0)), None)
+    if target is None:
+        raise RuntimeError(f"no window {address or 'focused'}")
+    a, workspace = target["address"], target["workspace"]["id"]
+    if any(c["fullscreen"] for c in clients if c["workspace"]["id"] == workspace):
+        raise RuntimeError("a window on this workspace is fullscreen")
+    if target["floating"]:
+        grow = max(grow, MIN - target["size"][axis])
+        half = -(grow // 2)
+        send([resize(a, axis, grow),
+              f"dispatch movewindowpixel {half if axis == 0 else 0} {half if axis == 1 else 0},address:{a}"])
+        return
+    cells, splits = measure(clients, workspace, axis, send)
+    steps = plan(cells, splits, a, axis, grow)
+    commands = [resize(*s) for s in steps]
+    if flags:
+        print(f"{len(cells)} windows, {len(splits)} movable splits; moves: {steps}")
+    if "--trial" in flags:
+        mid, end = send(commands + ["j/clients"] + [resize(*s) for s in undo(steps, cells, splits)] + ["j/clients"])
+        for b, r in sorted(cells.items(), key=lambda i: i[1]):
+            m, e = tiled(mid, workspace)[b], tiled(end, workspace)[b]
+            print("*" if b == a else " ", b, span(r, axis), "->", span(m, axis), "->", span(e, axis))
+    elif commands and "--dry-run" not in flags:
+        send(commands)
+
+
+if __name__ == "__main__":
+    try:
+        # A held key starts this faster than it finishes: drop the repeats.
+        import fcntl
+        lock = open(f"{os.environ['XDG_RUNTIME_DIR']}/hypr-grow.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(0)
+        main(sys.argv[1:])
+    except Exception as exc:  # a key bind has no terminal
+        import subprocess
+        print(f"hypr-grow: {exc}", file=sys.stderr)
+        subprocess.run(["notify-send", "-u", "critical", "hypr-grow", str(exc)], check=False)
+        sys.exit(1)
