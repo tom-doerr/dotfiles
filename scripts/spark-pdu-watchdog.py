@@ -4,7 +4,10 @@
 Down path: ping fails and the outlet draws <= down_max_watts (powered off).
 Hung path: every configured path from this host is silent for
 unreachable_seconds while the outlet is on and draws MORE than down_max_watts,
-and an independent witness (NAS Prometheus + NAS ping) cannot reach it either.
+and no independent witness reaches it either: the NAS Prometheus and ping from
+other devices (ping_witnesses: NAS, router, HA VM). Any witness that reaches it
+vetoes; one that cannot be asked abstains, so no single device is required; with
+NO witness at all spark-1's own view decides after no_witness_seconds (45 min).
 The hung path's addresses and witness command live in a private config file
 (SPARK_WATCHDOG_HUNG_CONFIG, default ~/.config/spark-pdu-watchdog/hung.json);
 without it the hung path is disabled (logged loudly) and the down path runs.
@@ -543,7 +546,7 @@ INSTANCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]+")
 SSH_ARG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.=_@:/-]*|-[A-Za-z]")
 DISABLED_LOG_INTERVAL_SECONDS = 3600.0
 HUNG_CONFIG_KEYS = frozenset({
-    "_comment", "hosts", "witness_ssh", "prometheus_url", "ntfy_url",
+    "_comment", "hosts", "ping_witnesses", "prometheus_url", "ntfy_url", "no_witness_seconds",
     "maintenance_file", "unreachable_seconds", "min_cycle_interval_seconds",
     "witness_retry_seconds", "max_observation_gap_seconds",
 })
@@ -566,13 +569,18 @@ class HungHost:
 @dataclass(frozen=True)
 class HungConfig:
     hosts: dict[str, HungHost]
-    witness_ssh: tuple[str, ...]
+    # name -> ssh argv ending in the witness host: independent vantage points (NAS, router, HA VM), so no single
+    # one can block recovery (user, Dec 19)
+    ping_witnesses: dict[str, tuple[str, ...]]
     prometheus_url: str
     ntfy_url: str
     maintenance_file: Path
     unreachable_seconds: float = 900.0
     min_cycle_interval_seconds: float = 3600.0
     witness_retry_seconds: float = 300.0
+    # When NO witness can be asked at all, spark-1's own view (every path silent, outlet powered) decides alone,
+    # but only after this much longer silence.
+    no_witness_seconds: float = 2700.0
     # A longer gap between two observations (e.g. this host stalled) restarts
     # the unreachable clock, so "continuously" really means observed.
     max_observation_gap_seconds: float = 90.0
@@ -580,7 +588,9 @@ class HungConfig:
 
 @dataclass(frozen=True)
 class WitnessResult:
-    reachable: bool
+    # True: a witness reaches the host; False: >= 1 witness is silent and none reaches it;
+    # None: no witness could be asked.
+    reachable: bool | None
     detail: str
 
 
@@ -634,14 +644,19 @@ def load_hung_config(path: Path = HUNG_CONFIG_FILE) -> HungConfig:
             ),
             prometheus_instance=instance,
         )
-    ssh = raw.get("witness_ssh")
-    if (
-        not isinstance(ssh, list)
-        or len(ssh) < 2
-        or ssh[0] != "ssh"
-        or not all(isinstance(a, str) and SSH_ARG_RE.fullmatch(a) for a in ssh)
-    ):
-        raise ValueError("witness_ssh must be an ssh argv list ending in the witness host")
+    witnesses = raw.get("ping_witnesses")
+    if not isinstance(witnesses, dict) or not witnesses:
+        raise ValueError("ping_witnesses must be a non-empty object of name -> ssh argv")
+    for name, ssh in witnesses.items():
+        if (
+            not isinstance(name, str)
+            or not LABEL_NAME_RE.fullmatch(name)
+            or not isinstance(ssh, list)
+            or len(ssh) < 2
+            or ssh[0] != "ssh"
+            or not all(isinstance(a, str) and SSH_ARG_RE.fullmatch(a) for a in ssh)
+        ):
+            raise ValueError(f"ping_witnesses[{name!r}] must be an ssh argv list ending in the witness host")
     urls = {}
     for key in ("prometheus_url", "ntfy_url"):
         value = raw.get(key)
@@ -653,13 +668,14 @@ def load_hung_config(path: Path = HUNG_CONFIG_FILE) -> HungConfig:
         raise ValueError("maintenance_file must be an absolute path")
     config = HungConfig(
         hosts=hosts,
-        witness_ssh=tuple(ssh),
+        ping_witnesses={name: tuple(ssh) for name, ssh in witnesses.items()},
         prometheus_url=urls["prometheus_url"],
         ntfy_url=urls["ntfy_url"],
         maintenance_file=Path(maintenance),
         unreachable_seconds=_positive(raw, "unreachable_seconds", 900),
         min_cycle_interval_seconds=_positive(raw, "min_cycle_interval_seconds", 3600),
         witness_retry_seconds=_positive(raw, "witness_retry_seconds", 300),
+        no_witness_seconds=_positive(raw, "no_witness_seconds", 2700),
         max_observation_gap_seconds=_positive(raw, "max_observation_gap_seconds", 90),
     )
     return config
@@ -775,41 +791,62 @@ def prometheus_witness(
     return WitnessResult(False, f"NAS Prometheus: node exporter down for {minutes:g} min")
 
 
-def nas_ping_witness(
+def ping_witness(
     config: HungConfig,
     host_cfg: HungHost,
+    name: str,
     run: Callable[[Sequence[Sequence[str]], float], list[int | None]] = run_parallel,
 ) -> WitnessResult:
-    """Ping each witness address from the witness host over ssh.
+    """Ping each witness address from witness `name` over ssh.
 
     ping exit 0 = reachable, 1 = no reply; anything else (ssh failure 255,
-    ping error 2, timeout) means the witness could not be asked.
+    ping error 2, timeout) = that address could not be tested. Silent needs at
+    least one tested address; none tested means this witness could not be asked.
     """
     labels = list(host_cfg.witness_addresses)
     argvs = [
-        [*config.witness_ssh, *ping_argv(host_cfg.witness_addresses[label], Settings())]
+        [*config.ping_witnesses[name], *ping_argv(host_cfg.witness_addresses[label], Settings())]
         for label in labels
     ]
     codes = run(argvs, 30.0)
     reachable = [label for label, code in zip(labels, codes) if code == 0]
     if reachable:
-        return WitnessResult(True, "NAS ping answered on " + ", ".join(reachable))
+        return WitnessResult(True, f"{name} ping answered on " + ", ".join(reachable))
+    silent = [label for label, code in zip(labels, codes) if code == 1]
     broken = [f"{label}={code}" for label, code in zip(labels, codes) if code != 1]
-    if broken:
-        raise WitnessError("NAS ping could not be asked: exit " + ", ".join(broken))
-    return WitnessResult(False, "NAS ping silent on " + ", ".join(labels))
+    if not silent:
+        raise WitnessError(f"{name} ping could not be asked: exit " + ", ".join(broken))
+    untested = f" (untested: {', '.join(broken)})" if broken else ""
+    return WitnessResult(False, f"{name} ping silent on " + ", ".join(silent) + untested)
 
 
 def ask_witness(config: HungConfig, host: str) -> WitnessResult:
-    """Both signals must say unreachable; the first that reaches the host wins."""
+    """Every witness that can be asked must find the host silent; the first that reaches it wins.
+
+    No single witness is required (user, Dec 19: an unreachable NAS must not stop
+    recovery): one that cannot be asked abstains. None asked -> reachable None.
+    """
     host_cfg = config.hosts[host]
-    prom = prometheus_witness(config, host_cfg)
-    if prom.reachable:
-        return prom
-    ping = nas_ping_witness(config, host_cfg)
-    if ping.reachable:
-        return ping
-    return WitnessResult(False, f"{prom.detail}; {ping.detail}")
+    checks: list[tuple[str, Callable[[], WitnessResult]]] = [
+        ("prometheus", lambda: prometheus_witness(config, host_cfg))
+    ] + [
+        (name, lambda name=name: ping_witness(config, host_cfg, name))
+        for name in config.ping_witnesses
+    ]
+    silent, unavailable = [], []
+    for name, check in checks:
+        try:
+            result = check()
+        except (WitnessError, OSError, SafetyError) as exc:
+            unavailable.append(f"{name}: {exc}")
+            continue
+        if result.reachable:
+            return result
+        silent.append(result.detail)
+    if not silent:
+        return WitnessResult(None, "no witness could be asked (" + "; ".join(unavailable) + ")")
+    not_asked = f" [not asked: {'; '.join(unavailable)}]" if unavailable else ""
+    return WitnessResult(False, "; ".join(silent) + not_asked)
 
 
 def hung_precondition(
@@ -889,9 +926,22 @@ def decide_hung(
         return Decision(False, f"witness failed: {exc}", "witness-unavailable")
     if result.reachable:
         return Decision(False, f"witness reaches it: {result.detail}", "witness-reachable")
+    if result.reachable is None:
+        if elapsed < config.no_witness_seconds:
+            return Decision(
+                False,
+                f"{result.detail}; cycling on spark-1's view alone after "
+                f"{config.no_witness_seconds / 60:g} min",
+                "witness-unavailable",
+            )
+        return Decision(
+            True,
+            f"no answer on any path for {elapsed / 60:.0f} min and {result.detail}: "
+            "spark-1's own view decides",
+        )
     return Decision(
         True,
-        f"no answer on any path for {elapsed / 60:.0f} min; witness agrees: {result.detail}",
+        f"no answer on any path for {elapsed / 60:.0f} min; witnesses agree: {result.detail}",
     )
 
 

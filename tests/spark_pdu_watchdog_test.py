@@ -294,7 +294,10 @@ HUNG_FIXTURE = {
     "min_cycle_interval_seconds": 3600,
     "witness_retry_seconds": 300,
     "max_observation_gap_seconds": 90,
-    "witness_ssh": ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "witness"],
+    "ping_witnesses": {
+        "nas": ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "witness"],
+        "router": ["ssh", "-o", "BatchMode=yes", "root@witness-b"],
+    },
     "prometheus_url": "http://prometheus.example:9090/api/v1/query",
     "ntfy_url": "http://ntfy.example/topic",
     "maintenance_file": "/nonexistent/maintenance.tsv",
@@ -362,7 +365,7 @@ class HungDecisionTest(unittest.TestCase):
         self.assertEqual(self.witness_calls, [])  # witness asked only at the end
         after = self.decide(10_000 + 900)
         self.assertTrue(after.cycle, after.reason)
-        self.assertIn("witness agrees", after.reason)
+        self.assertIn("witnesses agree", after.reason)
         self.assertEqual(self.witness_calls, ["spark-3"])
 
     def test_any_answering_path_resets_the_clock(self):
@@ -399,6 +402,15 @@ class HungDecisionTest(unittest.TestCase):
         decision = self.run_until(10_000 + 900, witness=self.witness(reachable))
         self.assertFalse(decision.cycle)
         self.assertEqual(decision.blocked_kind, "witness-reachable")
+
+    def test_no_witness_at_all_waits_for_the_longer_threshold(self):
+        nobody = WATCHDOG.WitnessResult(None, "no witness could be asked (fake)")
+        early = self.run_until(10_000 + 900, witness=self.witness(nobody))
+        self.assertFalse(early.cycle)
+        self.assertEqual(early.blocked_kind, "witness-unavailable")
+        late = self.run_until(10_000 + 2700, start=10_000 + 915, witness=self.witness(nobody))
+        self.assertTrue(late.cycle)
+        self.assertIn("spark-1's own view decides", late.reason)
 
     def test_unavailable_witness_blocks_the_cycle(self):
         for error in (WATCHDOG.WitnessError("ssh failed"), OSError("no ssh")):
@@ -491,7 +503,10 @@ class HungSafetyAndWitnessTest(unittest.TestCase):
         body["unreachable_second"] = 60
         self.assert_config_rejected(body)
         body = json.loads(json.dumps(HUNG_FIXTURE))
-        body["witness_ssh"] = ["sh", "-c", "true"]
+        body["ping_witnesses"] = {"nas": ["sh", "-c", "true"]}
+        self.assert_config_rejected(body)
+        body = json.loads(json.dumps(HUNG_FIXTURE))
+        body["ping_witnesses"] = {}
         self.assert_config_rejected(body)
 
     def test_prometheus_witness(self):
@@ -513,7 +528,7 @@ class HungSafetyAndWitnessTest(unittest.TestCase):
         with self.assertRaises(WATCHDOG.WitnessError):
             WATCHDOG.prometheus_witness(self.config, self.host_cfg, broken)
 
-    def test_nas_ping_witness(self):
+    def test_ping_witness(self):
         commands = []
         def run(codes):
             def fake(argvs, timeout):
@@ -521,29 +536,48 @@ class HungSafetyAndWitnessTest(unittest.TestCase):
                 return codes
             return fake
         two = self.config.hosts["spark-2"]
-        silent = WATCHDOG.nas_ping_witness(self.config, two, run([1, 1]))
+        silent = WATCHDOG.ping_witness(self.config, two, "nas", run([1, 1]))
         self.assertFalse(silent.reachable)
         self.assertEqual(
             commands[0],
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "witness",
              "ping", "-n", "-c", "2", "-W", "2", "198.51.100.2"],
         )
-        self.assertTrue(WATCHDOG.nas_ping_witness(self.config, two, run([1, 0])).reachable)
-        for codes in ([255, 1], [1, None], [2, 1]):
+        self.assertTrue(WATCHDOG.ping_witness(self.config, two, "router", run([1, 0])).reachable)
+        partly = WATCHDOG.ping_witness(self.config, two, "router", run([1, 2]))  # one address untestable
+        self.assertFalse(partly.reachable)
+        self.assertIn("untested", partly.detail)
+        for codes in ([255, 255], [2, None]):
             with self.assertRaises(WATCHDOG.WitnessError):
-                WATCHDOG.nas_ping_witness(self.config, two, run(codes))
+                WATCHDOG.ping_witness(self.config, two, "nas", run(codes))
 
-    def test_ask_witness_needs_both_signals(self):
+    def test_ask_witness_any_reach_vetoes_and_none_required(self):
         silent = WATCHDOG.WitnessResult(False, "silent")
         up = WATCHDOG.WitnessResult(True, "up")
-        cases = ((silent, silent, False), (up, silent, True), (silent, up, True))
-        for prom, ping, reachable in cases:
+        down = WATCHDOG.WitnessError("cannot ask")
+        def pings(nas, router):
+            by = {"nas": nas, "router": router}
+            def fake(config, host_cfg, name):
+                if isinstance(by[name], Exception):
+                    raise by[name]
+                return by[name]
+            return fake
+        cases = (
+            (silent, silent, silent, False),
+            (up, silent, silent, True),
+            (silent, silent, up, True),
+            (down, down, silent, False),     # the NAS gone: the router alone still confirms
+            (down, down, up, True),
+            (down, down, down, None),        # nobody: decided by the longer threshold
+        )
+        for prom, nas, router, reachable in cases:
+            prom_patch = ({"side_effect": prom} if isinstance(prom, Exception) else {"return_value": prom})
             with (
-                patch.object(WATCHDOG, "prometheus_witness", return_value=prom),
-                patch.object(WATCHDOG, "nas_ping_witness", return_value=ping),
+                patch.object(WATCHDOG, "prometheus_witness", **prom_patch),
+                patch.object(WATCHDOG, "ping_witness", side_effect=pings(nas, router)),
             ):
                 result = WATCHDOG.ask_witness(self.config, "spark-3")
-            self.assertEqual(result.reachable, reachable)
+            self.assertEqual(result.reachable, reachable, (prom, nas, router))
 
     def test_maintenance_windows(self):
         with TemporaryDirectory() as tmp:
