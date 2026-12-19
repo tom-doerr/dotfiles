@@ -9,7 +9,7 @@
   wallpaper init-db                               the schema in life_analytics + the first settings
 
 Each dimension = its base + three random parts (20m, 3h, 2d), each amp x a path that glides linearly from one
-target z ~ U(-1, 1) to the next; every leg's length is drawn log-uniform from the part's range (fade_min: 10-60 min,
+target z (uniform unless WALLPAPER_POLICY is enabled) to the next; every leg's length is drawn log-uniform from the part's range (fade_min: 10-60 min,
 1-6 h, 1-3 days), separately for each dimension and part, so the dimensions drift independently and continuously
 (stepped 20 min/3 h/2 day blocks until Dec 12 2026):
   brightness  log2 of the gamma level (gamma 1/level; 1.0 = the original, 2.22 = the Oct 2026 bright copies)
@@ -25,6 +25,7 @@ import json
 import math
 import os
 import random
+import runpy
 import signal
 import subprocess
 import sys
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS wallpaper.settings (
 CREATE TABLE IF NOT EXISTS wallpaper.draws (
     dim text NOT NULL, scale text NOT NULL, block_start timestamptz NOT NULL, block_end timestamptz NOT NULL,
     z double precision NOT NULL, drawn_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (dim, scale, block_start));
+ALTER TABLE wallpaper.draws ADD COLUMN IF NOT EXISTS assignment jsonb;
 ALTER TABLE wallpaper.draws ADD COLUMN IF NOT EXISTS z_from double precision;
 COMMENT ON COLUMN wallpaper.draws.z_from IS 'A part''s leg glides linearly from z_from (the previous leg''s z) at '
     'block_start to z at block_end; NULL = a stepped block (before 2026-12-12) or the evening fade''s draw.';
@@ -98,7 +100,41 @@ def draw(conn, dim, scale, start, end):
         return cur.fetchone()[0]
 
 
-def leg(conn, s, dim, scale, now):
+def assign(policy, background, amplitude, preview, minutes, magnitude, coin):
+    """Offer equal-magnitude targets. Record the conditional propensity of the chosen sign."""
+    targets = [-magnitude, magnitude]
+    candidates = [preview(background + amplitude*z) for z in targets]
+    details = policy(candidates=candidates, minutes=minutes)
+    p = details["p_plus"]
+    if not 0 < p < 1:
+        raise ValueError("policy must randomize both signs")
+    i = int(coin < p)
+    return targets[i], json.dumps(dict(details=details, targets=targets, candidates=candidates,
+                                      minutes=minutes, probability=p if i else 1-p, chosen=i,
+                                      amplitude=amplitude, background=background, coin=coin), allow_nan=False)
+
+
+def next_target(policy, s, dim, scale, minutes, state, f):
+    if not policy:
+        return random.uniform(-1, 1), None
+    magnitude, coin = random.random(), random.random()
+    try:
+        # Keep the other components at their last rendered values for this comparison.
+        amp = s["amp"][dim]
+        parts = state["parts"][dim]
+        base = s["base"][dim] + sum(a * parts[k] for k, a in amp.items() if k != scale)
+        def preview(value):
+            knobs = state["values"] | {dim: value}
+            return measure(render(state["day"][::8, ::8], state["night"][::8, ::8], f, knobs))
+        return assign(policy, base, amp[scale], preview, minutes, magnitude, coin)
+    except Exception as exc:
+        # Preserve the ongoing randomized experiment and display during a model outage.
+        print(f"wallpaper policy unavailable ({type(exc).__name__}: {exc}), uniform draw", file=sys.stderr)
+        return (magnitude if coin < .5 else -magnitude), json.dumps(
+            dict(unavailable=type(exc).__name__, probability=.5, coin=coin, targets=[-magnitude, magnitude]))
+
+
+def leg(conn, s, dim, scale, now, state, f):
     """The part's leg holding `now` (naive local) -> (start, end, z_from, z).  A finished leg is followed by a new one
     from its end (or from now, after a gap longer than the new leg) to a fresh target; concurrent callers insert the
     same start, so the first one wins and everyone reads the stored leg."""
@@ -111,22 +147,27 @@ def leg(conn, s, dim, scale, now):
                 start, end = (t.astimezone().replace(tzinfo=None) for t in row[:2])
                 if end > now:
                     return start, end, row[3] if row[2] is None else row[2], row[3]   # a stepped block holds its z
+            if state is None:
+                if row is None:
+                    raise RuntimeError("no draw yet, start wallpaper.service")
+                return now, now + timedelta(minutes=1), row[3], row[3]
             lo, hi = s["fade_min"][scale]
             minutes = math.exp(random.uniform(math.log(lo), math.log(hi)))
             start = now if row is None or now - end > timedelta(minutes=minutes) else end
-            cur.execute("INSERT INTO wallpaper.draws (dim, scale, block_start, block_end, z_from, z) "
-                        "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            target, assignment = next_target(state.get("policy"), s, dim, scale, minutes, state, f)
+            cur.execute("INSERT INTO wallpaper.draws (dim, scale, block_start, block_end, z_from, z, assignment) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
                         (dim, scale, start.astimezone(), (start + timedelta(minutes=minutes)).astimezone(),
-                         0.0 if row is None else row[3], random.uniform(-1, 1)))
+                         0.0 if row is None else row[3], target, assignment))
 
 
-def knobs(conn, s, now):
+def knobs(conn, s, now, state=None, f=None):
     """{dim: base + sum of amp x the parts' current z} and {dim: {scale: (z now, target z, leg end)}} at `now`."""
     values, parts = {}, {}
     for d in DIMS:
         parts[d] = {}
         for scale in s["amp"][d]:
-            start, end, z0, z1 = leg(conn, s, d, scale, now)
+            start, end, z0, z1 = leg(conn, s, d, scale, now, state, f)
             parts[d][scale] = (z0 + (z1 - z0) * ((now - start) / (end - start)), z1, end)
         values[d] = s["base"][d] + sum(s["amp"][d][k] * p[0] for k, p in parts[d].items())
     return values, parts
@@ -225,7 +266,8 @@ def tick(conn, state):
     now = datetime.now()
     sid, s = settings(conn)
     f = night(conn, s, now)
-    values, parts = knobs(conn, s, now)
+    values, parts = knobs(conn, s, now, state, f)
+    state.update(values=values, parts={d: {k: v[0] for k, v in p.items()} for d, p in parts.items()})
     key = (round(f, 3),) + tuple(round(values[d], 3) for d in DIMS)
     if key != state.get("key") or not shown():
         rgb = render(state["day"], state["night"], f, values)
@@ -246,6 +288,12 @@ def daemon():
         time.sleep(5)
     conn = connect()
     state = dict(day=load(DAY_IMAGE), night=load(NIGHT_IMAGE))
+    if path := os.environ.get("WALLPAPER_POLICY"):
+        state["policy"] = runpy.run_path(path)["policy"]
+        with conn.cursor() as cur:
+            cur.execute("SELECT brightness,blue,saturation,parts FROM wallpaper.minutes ORDER BY at DESC LIMIT 1")
+            if row := cur.fetchone():
+                state.update(values=dict(zip(DIMS, row[:3])), parts=row[3])
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})        # `wallpaper set` wakes us at once
     while True:
         tick(conn, state)
