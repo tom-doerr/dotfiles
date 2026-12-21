@@ -7,4 +7,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 # NGC pins its own packages through PIP_CONSTRAINT; these additions must not move torch or numpy.
 RUN pip install --no-cache-dir diffusers==0.39.0 transformers==5.5.4 peft rotary_embedding_torch \
         omegaconf einops gguf \
+ && pip install --no-cache-dir --no-deps opencv-python-headless \
  && python -c "import torch, cv2, PIL, diffusers, transformers; print(torch.__version__, cv2.__version__)"
