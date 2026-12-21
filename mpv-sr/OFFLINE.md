@@ -188,3 +188,29 @@ phase. 4K PNGs are ~7.5 MB each. The output passed all checks. At that rate the
 six videos (~35,000 frames) would take ~27 days; the user is judging the probe
 clip before deciding. If it goes ahead, declare `--mem` from the 47 GB peak (the
 probe declared 24) or lower the batch size.
+
+### The six-video queue (started 2026-12-21 07:05)
+
+User: "please do all videos", as low-urgency work that gives way when the GPU is needed, encoded so it can be
+regraded or re-encoded later. `systemd --user` unit `seedvr2-queue` on spark-1 runs `seedvr2_queue.sh spark-3 26
+'--models 3b --batch-size 13 --chunk-size 26 --vae-tile 1024 --archive --delete-frames'` over the six projects,
+shortest first (Avril `:3`, 720p to 2160p). Each video is a `gpu-run --preemptible` job named `seedvr2-<project>-<tag>`.
+- **Gives way and resumes.** gpu-run stops the container when other GPU work waits, a GPU claim is taken, or free
+  memory drops below its margin, and restarts it later (nas-infra resource-control README). `seedvr2_full.py` then
+  continues at the first missing frame: it cuts the rest of the source losslessly by frame index (SeedVR2's own skip
+  is an OpenCV seek, not frame-exact on VP9/MKV), checks the cut's first frame against the source's through OpenCV,
+  and renumbers the segment's PNGs into the main sequence (`work/seedvr-full/3b/segments/<first frame>/`). At most one
+  26-frame chunk is redone per stop. A resumed segment starts a fresh temporal window: one seam per stop.
+- **Paused, not stopped, during interactive use:** `resource-control-seedvr2-yield` docker-pauses `seedvr2-*` while
+  the finetune's gate holds (idea-rank 3D live fixes, website use with the FLUX renderer running).
+- **Archive output:** the runner writes 16-bit PNGs, rounded (upstream truncates the float [0,1] output to 8 bits).
+  Outputs per video: `full/<name>-seedvr2-3b-2x.master.mkv` = x265 12-bit 4:4:4 CRF 4, BT.709 limited range
+  (near-lossless, for regrading/re-encoding; ~4 GB), and `full/<name>-seedvr2-3b-2x.mkv` = x265 10-bit 4:2:0 CRF 16
+  (playback; NVDEC decodes it, unlike H.264 4:4:4). The model computes in bf16 (8 significant bits; finer only in
+  darker tones), so 12 bits keep all it produces. Measured per 4K frame: 16-bit PNG 33.8 MB, FFV1 16-bit 25.5 MB,
+  FFV1 12-bit 13.5 MB, x265 12-bit 4:4:4 CRF 4 <= 0.6 MB (intra; less with inter prediction).
+- **Batch 13 instead of 33** so the job fits spark-3's usual ~35 GB free (admission needs `--mem` + 8): the probe's
+  47 GB DiT peak at batch 33 (9 latent frames) scaled to 4 latent frames gives the declared 26 GB. Estimate, check the
+  log's `Peak` lines. Overlap 4 of 13 frames recomputes more than 4 of 33.
+- Models: no NVFP4 build of SeedVR2 exists (Dec 2026); fp8/GGUF variants trade quality, and the node upcasts them
+  for compute on GB10, so fp16 stays. Half of the time is the VAE (bf16 convolutions), which a DiT quant does not touch.
