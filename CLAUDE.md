@@ -162,6 +162,17 @@ Add local semantic search alongside existing ripgrep/fzf flows using a persisten
 - Workspaces pinned left→right: 4 (FCZKPF4), 5 (58ZKPF4), 6 (9FZKPF4),
   with `default:true, persistent:true` — they return home when a Dell
   reconnects and survive as empty workspaces.
+- **Hardware settings over DDC/CI (Dec 21 2026): contrast 100 on all three (user: "looks much
+  better"; Dell default 75, above it highlights clip).** `scripts/display-ddc-apply` sets + reads back
+  brightness 0x10 = 100 and contrast 0x12 = 100 per serial (`ddcutil --sn`, ~11 s), runs from an
+  `exec-once` (log `journalctl -t display-ddc-apply`, critical notification on failure). The monitors
+  keep the values themselves; the script only repairs an OSD reset/preset change. Change a value =
+  edit the script's `VCP` map, not the OSD (the next login would undo the OSD). `ddcutil` works as
+  tom without the `i2c` group (device ACL). Buses on Dec 21: 9FZKPF4 `/dev/i2c-0`, 58ZKPF4 `-3`,
+  FCZKPF4 `-4`. Before (factory): brightness 100, contrast 75, preset 0x14 = 6500 K, RGB gains
+  100/100/100, display mode 0xDC Standard. **No DDC gamma (0x72 not offered)**: gamma = compositor
+  only (hyprsunset, not installed). Other codes: 0x87 sharpness, 0x66 ambient light sensor (reads
+  invalid), 0xE0-0xF1 Dell-specific. Changing these is no modeset (unlike any monitorv2 change).
 
 ### Keyboard
 - ZSA Voyager (compact split, no arrow keys)
