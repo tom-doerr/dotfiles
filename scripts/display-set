@@ -1,56 +1,169 @@
-#!/usr/bin/env bash
-# Set the three Dell U2725QE in one go: hardware over DDC/CI + software gamma.
-#   display-set --brightness 100 --contrast 100 --preset 9300 --gamma 1.2
-#   display-set --rgb 100,96,92        # custom white: User 1 preset + R,G,B gains
-#   display-set --only left --contrast 90
-# Presets: srgb 5000 6500 7500 9300 10000 user1. Gamma 1.0 = off (higher = brighter midtones).
-# Gamma = wlsunset (~/.local/opt/wlsunset) as transient user unit display-gamma; gone at reboot.
-set -euo pipefail
+#!/usr/bin/env python3
+"""Set the three Dell U2725QE (DDC/CI) + software gamma, and record every change.
 
-brightness=100 contrast=100 preset=9300 gamma=1.2 rgb= only=
-while (($#)); do
-  case $1 in
-    --brightness) brightness=$2 ;; --contrast) contrast=$2 ;; --preset) preset=$2 ;;
-    --gamma) gamma=$2 ;; --rgb) rgb=$2 ;; --only) only=$2 ;;
-    *) echo "unknown argument: $1" >&2; exit 2 ;;
-  esac
-  shift 2
-done
+  display-set                                   show the current state
+  display-set --contrast 90 --gamma 1.3         change; unset options keep their current value
+  display-set --only left --rgb 100,95,90       custom white on one monitor (User 1 preset)
+  display-set --note "evening test" ...         note stored with the change
+  display-set --restore                         re-apply the last state (Hyprland exec-once)
+  display-set --log [N]                         last N changes
 
-declare -A PRESET=([srgb]=0x01 [5000]=0x04 [6500]=0x05 [7500]=0x06 [9300]=0x08 [10000]=0x09 [user1]=0x0b)
-declare -A SERIAL=([left]=FCZKPF4 [middle]=58ZKPF4 [right]=9FZKPF4)
-[[ -n ${PRESET[$preset]:-} ]] || { echo "unknown preset: $preset" >&2; exit 2; }
-code=${PRESET[$preset]}
-vcp=(10 "$brightness" 12 "$contrast")
-if [[ -n $rgb ]]; then
-  IFS=, read -r r g b <<<"$rgb"
-  code=0x0b; vcp+=(14 "$code" 16 "$r" 18 "$g" 1A "$b")   # gains only act in a User preset
-else
-  vcp+=(14 "$code")
-fi
+The record is Postgres life_analytics, table display.changes (one row per change, full state).
+Presets: srgb 5000 6500 7500 9300 10000 user1. Gamma 1.0 = off; > 1 = brighter midtones.
+Gamma = wlsunset (~/.local/opt/wlsunset) as transient user unit display-gamma.
+"""
+import argparse
+import copy
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 
-# Serial -> I2C bus once (parallel ddcutil --sn calls collide while probing), then one job per bus.
-declare -A BUS
-while read -r bus sn; do BUS[$sn]=$bus; done < <(ddcutil detect --terse |
-  awk '/I2C bus:/{sub("/dev/i2c-","",$3); b=$3} /Monitor:/{n=split($0,a,":"); print b, a[n]}')
-names=(left middle right); [[ -n $only ]] && names=("$only")
-pids=()
-for n in "${names[@]}"; do
-  sn=${SERIAL[$n]:?unknown monitor $n (left|middle|right)}
-  bus=${BUS[$sn]:?monitor $n ($sn) not found by ddcutil detect}
-  ( ddcutil --bus "$bus" setvcp "${vcp[@]}" &&
-    echo "$n: $(ddcutil --bus "$bus" getvcp 10 12 14 16 18 1A --brief | awk '{printf "%s=%s ", $2, $4}')" ) &
-  pids+=($!)
-done
-fail=0; for p in "${pids[@]}"; do wait "$p" || fail=1; done
-((fail == 0)) || { echo "DDC: at least one monitor failed" >&2; exit 1; }
+import psycopg2
 
-systemctl --user stop display-gamma 2>/dev/null || true
-systemctl --user reset-failed display-gamma 2>/dev/null || true
-if [[ $gamma != 1.0 && $gamma != 1 ]]; then
-  systemd-run --user --quiet --unit=display-gamma -E WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" \
-    "$HOME/.local/opt/wlsunset/root/usr/bin/wlsunset" -t 6499 -T 6500 -g "$gamma"
-  sleep 1
-  systemctl --user is-active --quiet display-gamma || { echo "gamma: display-gamma failed (journalctl --user -u display-gamma)" >&2; exit 1; }
-fi
-echo "gamma: $gamma"
+DSN = "dbname=life_analytics"
+SERIAL = {"left": "FCZKPF4", "middle": "58ZKPF4", "right": "9FZKPF4"}
+PRESET = {"srgb": 0x01, "5000": 0x04, "6500": 0x05, "7500": 0x06, "9300": 0x08, "10000": 0x09, "user1": 0x0B}
+WLSUNSET = os.path.expanduser("~/.local/opt/wlsunset/root/usr/bin/wlsunset")
+
+
+def sh(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+def buses():
+    """Serial -> I2C bus from ONE detect (parallel `ddcutil --sn` calls collide while probing)."""
+    out, bus = {}, None
+    for line in sh("ddcutil", "detect", "--terse").splitlines():
+        if "I2C bus:" in line:
+            bus = line.split("/dev/i2c-")[1].strip()
+        elif "Monitor:" in line:
+            out[line.rsplit(":", 1)[1].strip()] = bus
+    return out
+
+
+def vcp_pairs(m):
+    pairs = {"10": m["brightness"], "12": m["contrast"]}
+    if m["rgb"]:
+        pairs.update({"14": PRESET["user1"], "16": m["rgb"][0], "18": m["rgb"][1], "1A": m["rgb"][2]})
+    else:
+        pairs["14"] = PRESET[m["preset"]]
+    return pairs
+
+
+def apply_monitor(bus, m):
+    want = vcp_pairs(m)
+    sh("ddcutil", "--bus", bus, "setvcp", *[str(x) for kv in want.items() for x in kv])
+    got = {}
+    for line in sh("ddcutil", "--bus", bus, "getvcp", *want, "--brief").splitlines():
+        f = line.split()  # VCP 10 C 100 100 | VCP 14 SNC x08
+        got[f[1].upper()] = int(f[3].lstrip("x"), 16) if f[2] == "SNC" else int(f[3])
+    return got, all(got.get(k.upper()) == int(v) for k, v in want.items())
+
+
+def apply_gamma(gamma):
+    subprocess.run(["systemctl", "--user", "stop", "display-gamma"], capture_output=True)
+    subprocess.run(["systemctl", "--user", "reset-failed", "display-gamma"], capture_output=True)
+    if gamma == 1.0:
+        return True
+    sh("systemd-run", "--user", "--quiet", "--unit=display-gamma",
+       "-E", "WAYLAND_DISPLAY=" + os.environ.get("WAYLAND_DISPLAY", "wayland-1"),
+       WLSUNSET, "-t", "6499", "-T", "6500", "-g", str(gamma))
+    time.sleep(1)
+    return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "display-gamma"]).returncode == 0
+
+
+def apply(state, names, gamma=True):
+    bus = buses()
+    missing = [n for n in names if SERIAL[n] not in bus]
+    if missing:
+        print(f"FAIL   monitor(s) not found by ddcutil detect: {missing}", file=sys.stderr)
+    names = [n for n in names if n not in missing]
+    with ThreadPoolExecutor(max(len(names), 1)) as ex:
+        res = dict(zip(names, ex.map(lambda n: apply_monitor(bus[SERIAL[n]], state["monitors"][n]), names)))
+    readback = {n: r[0] for n, r in res.items()}
+    ok = not missing and all(r[1] for r in res.values())
+    for n in names:
+        print(f"{n:6} {'ok  ' if res[n][1] else 'FAIL'} {readback[n]}")
+    if not gamma:
+        return readback, ok
+    gamma_ok = apply_gamma(state["gamma"])
+    print(f"gamma  {'ok  ' if gamma_ok else 'FAIL (journalctl --user -u display-gamma)'} {state['gamma']}")
+    return readback, ok and gamma_ok
+
+
+def show(state):
+    for n in SERIAL:
+        m = state["monitors"][n]
+        white = f"rgb {','.join(map(str, m['rgb']))}" if m["rgb"] else f"preset {m['preset']}"
+        print(f"{n:6} brightness {m['brightness']:3}  contrast {m['contrast']:3}  {white}")
+    print(f"gamma  {state['gamma']}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--brightness", type=int)
+    p.add_argument("--contrast", type=int)
+    p.add_argument("--preset", choices=[k for k in PRESET if k != "user1"])
+    p.add_argument("--rgb", help="R,G,B gains 0-100 (selects the User 1 preset)")
+    p.add_argument("--gamma", type=float)
+    p.add_argument("--only", choices=list(SERIAL))
+    p.add_argument("--note")
+    p.add_argument("--restore", action="store_true")
+    p.add_argument("--log", nargs="?", const=10, type=int)
+    a = p.parse_args()
+
+    conn = psycopg2.connect(DSN)
+    cur = conn.cursor()
+    if a.log:
+        cur.execute("select ts, ok, source, state, note from display.changes order by ts desc limit %s", (a.log,))
+        for ts, ok, src, st, note in reversed(cur.fetchall()):
+            mons = {json.dumps({k: v for k, v in m.items() if v is not None}, separators=(",", ":"))
+                    for m in st["monitors"].values()}  # identical monitors print once
+            print(f"{ts:%Y-%m-%d %H:%M:%S} {'ok' if ok else 'FAIL'} {src:8} gamma {st['gamma']} "
+                  f"{' | '.join(sorted(mons))}{'  # ' + note if note else ''}")
+        return
+    cur.execute("select state from display.changes order by ts desc limit 1")
+    row = cur.fetchone()
+    if row is None:
+        sys.exit("display.changes is empty: no state to start from")
+    old = row[0]
+
+    if a.restore:
+        _, ok = apply(old, list(SERIAL))
+        sys.exit(0 if ok else 1)
+    changes = {k: getattr(a, k) for k in ("brightness", "contrast", "preset", "rgb", "gamma")}
+    if all(v is None for v in changes.values()):
+        show(old)
+        return
+
+    new = copy.deepcopy(old)
+    if a.gamma is not None:
+        new["gamma"] = a.gamma
+    names = [a.only] if a.only else list(SERIAL)
+    for n in names:
+        m = new["monitors"][n]
+        for k in ("brightness", "contrast"):
+            if changes[k] is not None:
+                m[k] = changes[k]
+        if a.preset:
+            m["preset"], m["rgb"] = a.preset, None
+        if a.rgb:
+            m["rgb"] = [int(x) for x in a.rgb.split(",")]
+            if len(m["rgb"]) != 3:
+                sys.exit("--rgb needs R,G,B")
+    if new == old:
+        print("no change (nothing logged); --restore re-applies the current state")
+        return
+    readback, ok = apply(new, names, gamma=new["gamma"] != old["gamma"])
+    cur.execute("insert into display.changes (state, readback, ok, source, args, note) values (%s, %s, %s, 'cli', %s, %s)",
+                (json.dumps(new), json.dumps(readback), ok, shlex.join(sys.argv[1:]), a.note))
+    conn.commit()
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

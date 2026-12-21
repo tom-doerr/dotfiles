@@ -162,25 +162,28 @@ Add local semantic search alongside existing ripgrep/fzf flows using a persisten
 - Workspaces pinned left→right: 4 (FCZKPF4), 5 (58ZKPF4), 6 (9FZKPF4),
   with `default:true, persistent:true` — they return home when a Dell
   reconnects and survive as empty workspaces.
-- **Hardware settings over DDC/CI (Dec 21 2026): contrast 100 on all three (user: "looks much
-  better"; Dell default 75, above it highlights clip).** `scripts/display-ddc-apply` sets + reads back
-  brightness 0x10 = 100 and contrast 0x12 = 100 per serial (`ddcutil --sn`, ~11 s), runs from an
-  `exec-once` (log `journalctl -t display-ddc-apply`, critical notification on failure). The monitors
-  keep the values themselves; the script only repairs an OSD reset/preset change. Change a value =
-  edit the script's `VCP` map, not the OSD (the next login would undo the OSD). `ddcutil` works as
-  tom without the `i2c` group (device ACL). Buses on Dec 21: 9FZKPF4 `/dev/i2c-0`, 58ZKPF4 `-3`,
-  FCZKPF4 `-4`. Before (factory): brightness 100, contrast 75, preset 0x14 = 6500 K, RGB gains
-  100/100/100, display mode 0xDC Standard. **No DDC gamma (0x72 not offered)**: gamma = compositor
-  only (hyprsunset, not installed). Other codes: 0x87 sharpness, 0x66 ambient light sensor (reads
-  invalid), 0xE0-0xF1 Dell-specific. Changing these is no modeset (unlike any monitorv2 change).
-- **Experimenting: `display-set` (scripts/, symlinked into `~/.local/bin`; Dec 21).** Defaults = the
-  current settings: `display-set --brightness 100 --contrast 100 --preset 9300 --gamma 1.2`; `--rgb
-  R,G,B` (switches to User 1, the only preset where gains act), `--only left|middle|right`. Resolves
-  serial → bus with ONE `ddcutil detect`, then sets the three in parallel by `--bus` (~3.7 s): parallel
-  `--sn` calls collide while probing ("Display not found"). Gamma = wlsunset (Ubuntu deb unpacked to
+- **Monitor settings = `display-set` (Dec 21 2026, user: one CLI, permanent, every change recorded).**
+  `scripts/display-set` (Python, symlinked into `~/.local/bin`): no args = current state; `--brightness
+  --contrast --preset {srgb,5000,6500,7500,9300,10000} --rgb R,G,B` (User 1 preset, the only one where
+  gains act) `--gamma G` (1.0 = off, > 1 = brighter midtones) `--only left|middle|right --note TEXT`;
+  unset options keep their current value; `--log [N]`; `--restore` = re-apply the last state (Hyprland
+  `exec-once`, journal tag `display-set`, critical notification on failure). **Record = Postgres
+  `life_analytics` (spark-1, peer auth) table `display.changes`:** one row per change with the FULL
+  resulting state (jsonb), the per-monitor readback, `ok`, the command line, a note; a no-op change logs
+  nothing. The current state IS the latest row, so **never change settings in the OSD** (the next login
+  restores the logged state; an OSD change is unrecorded). Rows 1-4 are backfilled from the session notes
+  (factory 04:40, contrast 100 04:48:36, 9300 K 04:56:14, gamma 1.2 05:03:51); rows 5-6 = a reverted test.
+  Mechanics: serial → bus from ONE `ddcutil detect` (parallel `--sn` calls collide while probing:
+  "Display not found"), then one thread per bus (~3.6 s); `ddcutil` works as tom without the `i2c` group
+  (device ACL); the preset reads back as `x08`. Gamma = wlsunset (Ubuntu deb unpacked to
   `~/.local/opt/wlsunset/root`, no root) as transient user unit `display-gamma` (`-t 6499 -T 6500`:
-  wlsunset refuses equal temps), `-g` > 1 = brighter midtones; 1.0 stops it. Gamma is not re-applied
-  at login yet, and `display-ddc-apply` still enforces only brightness + contrast.
+  wlsunset refuses equal temps), restarted only when gamma changes (a restart briefly resets the ramp);
+  grim cannot show it (the LUT acts after the framebuffer). Factory state: brightness 100, contrast 75,
+  6500 K, gains 100/100/100, display mode 0xDC Standard. Dell contrast > 75 clips the top highlight steps;
+  9300 K costs ~10-25 % luminance vs 6500 K (red + green attenuated, model in claude-notes). **No DDC gamma
+  (0x72 not offered).** Other codes: 0x87 sharpness, 0x66 ambient light sensor (reads invalid), 0xE0-0xF1
+  Dell-specific. None of this is a modeset (unlike any monitorv2 change). `display-ddc-apply` (Dec 21,
+  brightness + contrast only) was REPLACED by `display-set --restore` the same day.
 
 ### Keyboard
 - ZSA Voyager (compact split, no arrow keys)
