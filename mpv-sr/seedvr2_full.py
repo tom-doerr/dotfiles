@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -40,7 +41,15 @@ def audio_hash(path):
         '-c', 'copy', '-f', 'hash', '-hash', 'sha256', '-'], text=True).strip()
 
 
-def encode(source, frames, output, timeline, size, log):
+# (pixel format, encoder options). CRF values are hand-set quality targets, not derived:
+# PLAYBACK_X264 = the original full-song output; HEVC_MASTER = near-lossless 12-bit 4:4:4 to regrade or
+# re-encode later (user 2026-12-21); HEVC_PLAYBACK = 4:2:0 10-bit, which the Spark's NVDEC can decode.
+PLAYBACK_X264 = ('yuv444p10le', ['-c:v', 'libx264', '-preset', 'fast', '-crf', '14', '-threads', '4'])
+HEVC_MASTER = ('yuv444p12le', ['-c:v', 'libx265', '-preset', 'medium', '-crf', '4', '-x265-params', 'log-level=warning'])
+HEVC_PLAYBACK = ('yuv420p10le', ['-c:v', 'libx265', '-preset', 'medium', '-crf', '16', '-x265-params', 'log-level=warning'])
+
+
+def encode(source, frames, output, timeline, size, log, codec=PLAYBACK_X264):
     """Publish only a fully decoded render with matching frame PTS and audio."""
     from PIL import Image
     if output.exists():
@@ -72,14 +81,14 @@ def encode(source, frames, output, timeline, size, log):
         raise FileExistsError(f'Preserved interrupted encode: {partial}')
     # The source supplies the video clock and nominal frame rate. The blend
     # selects only generated pixels; matching per-frame PTS prevents repeats.
-    filters = (f'[1:v]scale={size[0]}:{size[1]}:flags=neighbor,format=yuv444p10le[clock];'
-               '[0:v]scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuv444p10le[generated];'
+    pix_fmt, codec_args = codec
+    filters = (f'[1:v]scale={size[0]}:{size[1]}:flags=neighbor,format={pix_fmt}[clock];'
+               f'[0:v]scale=iw:ih:out_color_matrix=bt709:out_range=tv,format={pix_fmt}[generated];'
                '[clock][generated]blend=all_expr=B:shortest=1:repeatlast=0[v]')
     command = ['ffmpeg', '-v', 'warning', '-n', '-copyts', '-filter_complex_threads', '2',
                '-itsoffset', str(timeline[0]), '-f', 'concat', '-safe', '0', '-i', str(manifest),
                '-i', str(source), '-filter_complex', filters, '-map', '[v]', '-map', '1:a:0',
-               '-c:v', 'libx264', '-preset', 'fast', '-crf', '14', '-threads', '4',
-               '-fps_mode', 'passthrough', '-enc_time_base', '1:1000',
+               *codec_args, '-fps_mode', 'passthrough', '-enc_time_base', '1:1000',
                '-color_range', 'tv', '-colorspace', 'bt709', '-color_trc', 'bt709',
                '-color_primaries', 'bt709', '-c:a', 'copy', '-avoid_negative_ts', 'disabled',
                str(partial)]
@@ -102,6 +111,68 @@ def encode(source, frames, output, timeline, size, log):
                 output_sha256=sha256(output))
 
 
+def contiguous(directory, stem):
+    """Frames <stem>_000000.png... present without a gap. A stopped render can leave its last PNG
+    half-written: that one is removed. Frames after a gap are an error, never skipped."""
+    from PIL import Image
+    names = {path.name for path in directory.glob('*.png')}
+    done = 0
+    while f'{stem}_{done:06d}.png' in names:
+        done += 1
+    if len(names) != done:
+        raise ValueError(f'{directory}: frames after a gap at {done}')
+    if done:
+        last = directory / f'{stem}_{done - 1:06d}.png'
+        try:
+            with Image.open(last) as image:
+                image.load()
+        except OSError:
+            last.unlink()
+            done -= 1
+    return done
+
+
+def merge_segments(job, frame_dir, stem):
+    """Move each resumed segment's frames (segments/<first frame>/) into the main sequence."""
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    done = contiguous(frame_dir, stem)
+    for segment in sorted((job / 'segments').glob('[0-9]*'), key=lambda path: int(path.name)):
+        first = int(segment.name)
+        if first != done:
+            raise ValueError(f'{segment} does not continue the {done} frames already done')
+        name = f'resume-{first:06d}'
+        made = contiguous(segment / name, name) if (segment / name).exists() else 0
+        for i in range(made):
+            (segment / name / f'{name}_{i:06d}.png').rename(frame_dir / f'{stem}_{first + i:06d}.png')
+        shutil.rmtree(segment)
+        done = first + made
+    return done
+
+
+def cut_remaining(source, first, total, path):
+    """Frames first.. of source as a lossless file: SeedVR2 skips frames with an OpenCV seek, which is
+    not frame-exact on VP9 in Matroska. Proven by comparing the cut's first frame with the source's,
+    both read through OpenCV as SeedVR2 reads them."""
+    import cv2
+    import numpy as np
+    subprocess.run(['ffmpeg', '-v', 'error', '-n', '-i', str(source), '-map', '0:v:0',
+                    '-vf', f'select=gte(n\\,{first})', '-fps_mode', 'passthrough', '-c:v', 'ffv1',
+                    str(path)], check=True)
+    count = int(subprocess.check_output([
+        'ffprobe', '-v', 'error', '-count_packets', '-select_streams', 'v:0', '-show_entries',
+        'stream=nb_read_packets', '-of', 'csv=p=0', str(path)], text=True))
+    if count != total - first:
+        raise ValueError(f'{path} has {count} frames, expected {total - first}')
+    reader = cv2.VideoCapture(str(source))
+    for _ in range(first):
+        if not reader.grab():
+            raise ValueError(f'OpenCV read only {_} frames of {source}')
+    ok_source, expected = reader.read()
+    ok_cut, actual = cv2.VideoCapture(str(path)).read()
+    if not (ok_source and ok_cut and np.array_equal(expected, actual)):
+        raise ValueError(f'First frame of {path} differs from source frame {first}')
+
+
 def project_prefix(root):
     """Output name prefix: the project directory is '<name>-<11-character YouTube id>'."""
     name = root.name
@@ -122,6 +193,8 @@ def main():
                         help='tile size for VAE encode and decode; 0 = untiled')
     parser.add_argument('--python', default=str(Path.home() / 'seedvr2-bench/venv/bin/python'),
                         help='interpreter with SeedVR2 dependencies (python3 inside the container)')
+    parser.add_argument('--archive', action='store_true',
+                        help='16-bit PNG frames; outputs an HEVC 12-bit 4:4:4 .master.mkv and an HEVC 10-bit playback copy')
     parser.add_argument('--delete-frames', action='store_true',
                         help='delete the PNG frames once the output is validated and published')
     args = parser.parse_args()
@@ -172,6 +245,8 @@ def main():
                         runner_sha256=sha256(runner))
             if args.vae_tile:
                 spec['vae_tile'] = args.vae_tile
+            if args.archive:
+                spec['png_bits'] = 16
             complete = output.with_suffix('.json')
             if complete.exists():
                 previous = json.loads(complete.read_text())
@@ -190,36 +265,53 @@ def main():
                 if json.loads(inference_complete.read_text()) != spec:
                     raise ValueError('Saved inference uses different settings or input')
             else:
-                if frame_dir.exists() and any(frame_dir.iterdir()):
+                # A stopped render resumes where it stopped, only with the settings it started with.
+                partial_spec = job / 'inference-spec.json'
+                if partial_spec.exists():
+                    if json.loads(partial_spec.read_text()) != spec:
+                        raise ValueError('Partial inference uses different settings or input')
+                elif frame_dir.exists() and any(frame_dir.iterdir()):
                     raise FileExistsError(f'Preserved incomplete inference: {frame_dir}')
+                else:
+                    save(partial_spec, spec)
+                done = merge_segments(job, frame_dir, source.stem)
+                render_input, render_root, watch = source, frame_root, frame_dir
+                if done:
+                    segment = job / 'segments' / str(done)
+                    segment.mkdir(parents=True)
+                    render_input = segment / f'resume-{done:06d}.mkv'
+                    print(f'{model}: resuming at frame {done}', flush=True)
+                    cut_remaining(source, done, len(timeline), render_input)
+                    render_root, watch = segment, segment / render_input.stem
                 if args.drop_caches:
                     session = subprocess.check_output([
                         'tmux', 'display-message', '-p', '-t', os.environ['TMUX_PANE'], '#S'], text=True).strip()
                     if session != 'base':
                         raise RuntimeError('sudo drop-caches must run in tmux base')
                     subprocess.run(['sudo', '-n', 'drop-caches'], check=True)
-                command = [str(python), '-u', str(runner), str(source), '--output', str(frame_root),
+                command = [str(python), '-u', str(runner), str(render_input), '--output', str(render_root),
                            '--output_format', 'png', '--dit_model', checkpoint.name,
                            '--attention_mode', 'sdpa', '--resolution', str(size[1]),
                            '--batch_size', str(args.batch_size), '--temporal_overlap', '4',
                            '--chunk_size', str(args.chunk_size), '--seed', '42',
-                           '--color_correction', 'lab', '--load_cap', str(len(timeline)), '--debug']
+                           '--color_correction', 'lab', '--load_cap', str(len(timeline) - done), '--debug']
                 if args.vae_tile:
                     command += ['--vae_encode_tiled', '--vae_encode_tile_size', str(args.vae_tile),
                                 '--vae_decode_tiled', '--vae_decode_tile_size', str(args.vae_tile)]
-                env = dict(os.environ, MALLOC_TRIM_THRESHOLD_='0', PYTHONDONTWRITEBYTECODE='1')
+                env = dict(os.environ, MALLOC_TRIM_THRESHOLD_='0', PYTHONDONTWRITEBYTECODE='1',
+                           SEEDVR2_PNG_BITS='16' if args.archive else '8')
                 status.update(status='rendering', command=command,
                               started_at=datetime.now().astimezone().isoformat(), spec=spec,
                               log=str(job / 'inference.log'))
                 save(queue_path, queue)
-                print(f'{model}: starting {len(timeline)}-frame render', flush=True)
-                with (job / 'inference.log').open('w') as log:
+                print(f'{model}: rendering frames {done}-{len(timeline) - 1}', flush=True)
+                with (job / 'inference.log').open('a') as log:
                     proc = subprocess.Popen(['nice', '-n', '10', *command], cwd=repo,
                                             stdout=log, stderr=subprocess.STDOUT, env=env)
                     status['pid'] = proc.pid
                     save(queue_path, queue)
                     while proc.poll() is None:
-                        saved = len(list(frame_dir.glob('*.png')))
+                        saved = done + len(list(watch.glob('*.png')))
                         if saved != status['saved_frames']:
                             print(f'{model}: {saved}/{len(timeline)} frames saved', flush=True)
                         status.update(saved_frames=saved,
@@ -228,6 +320,8 @@ def main():
                         time.sleep(30)
                     if proc.returncode:
                         raise RuntimeError(f'Inference exited {proc.returncode}; see {job / "inference.log"}')
+                if merge_segments(job, frame_dir, source.stem) != len(timeline):
+                    raise ValueError('Inference ended without every frame')
                 save(inference_complete, spec)
             frames = sorted(frame_dir.glob('*.png'))
             expected = [f'{source.stem}_{i:06d}.png' for i in range(len(timeline))]
@@ -236,8 +330,20 @@ def main():
             status.update(status='encoding and validating', saved_frames=len(frames))
             save(queue_path, queue)
             print(f'{model}: inference complete; encoding and validating', flush=True)
-            with (job / 'encoding.log').open('w') as log:
-                result = encode(source, frames, output, timeline, size, log)
+            with (job / 'encoding.log').open('a') as log:
+                master = None
+                if args.archive:
+                    master_path = output.with_name(output.stem + '.master.mkv')
+                    if master_path.exists():  # an earlier attempt published it; trust it only if it decodes
+                        subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(master_path), '-f', 'null', '-'],
+                                       stdout=log, stderr=subprocess.STDOUT, check=True)
+                        master = dict(output=str(master_path), output_sha256=sha256(master_path))
+                    else:
+                        master = encode(source, frames, master_path, timeline, size, log, HEVC_MASTER)
+                result = encode(source, frames, output, timeline, size, log,
+                                HEVC_PLAYBACK if args.archive else PLAYBACK_X264)
+                if master:
+                    result['master'] = master
             result.update(spec=spec, tooling_commit=queue['tooling_commit'],
                           elapsed_seconds=round(time.monotonic() - start, 2),
                           completed_at=datetime.now().astimezone().isoformat())

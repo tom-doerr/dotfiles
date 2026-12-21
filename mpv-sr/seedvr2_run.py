@@ -17,6 +17,23 @@ def with_memory_release(cleanup, clear_memory):
     return release
 
 
+def save_frames_16bit(frames_tensor, output_dir, base_name, start_index=0):
+    """Replaces upstream save_frames_to_image: 16-bit PNG, rounded. Upstream writes
+    (x * 255).astype(uint8), which drops the float output to 8 bits and truncates (half a step dark)."""
+    import cv2
+    import numpy as np
+    frames = frames_tensor.cpu().numpy()
+    if frames.ndim != 4 or frames.shape[3] != 3:
+        raise ValueError(f'Expected RGB frames [T, H, W, 3], got {frames.shape}')
+    frames = np.round(np.clip(frames, 0, 1) * 65535).astype(np.uint16)
+    os.makedirs(output_dir, exist_ok=True)
+    for idx, frame in enumerate(frames):
+        path = os.path.join(output_dir, f'{base_name}_{start_index + idx:06d}.png')
+        if not cv2.imwrite(path, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)):
+            raise OSError(f'Could not write {path}')
+    return len(frames)
+
+
 def init_cuda_compacted(gib):
     """A new GB10 CUDA context needs one contiguous order>=9 block; on a fragmented Spark it fails with
     'out of memory' at the first allocation. Faulting in a MADV_HUGEPAGE area makes the kernel compact,
@@ -63,7 +80,15 @@ def main():
         setattr(generation_phases, name, with_memory_release(original, clear_memory))
     print('[runner] enabled allocator cleanup after DiT and VAE disposal', flush=True)
     sys.argv[0] = str(repo / 'inference_cli.py')
-    runpy.run_path(sys.argv[0], run_name='__main__')
+    # Load the CLI without running it, so its PNG writer can be replaced first.
+    cli = runpy.run_path(sys.argv[0], run_name='seedvr2_cli')
+    bits = os.environ.get('SEEDVR2_PNG_BITS', '8')
+    if bits == '16':
+        cli['main'].__globals__['save_frames_to_image'] = save_frames_16bit
+        print('[runner] writing 16-bit PNG frames (rounded)', flush=True)
+    elif bits != '8':
+        raise ValueError(f'SEEDVR2_PNG_BITS must be 8 or 16, not {bits}')
+    cli['main']()
 
 
 if __name__ == '__main__':

@@ -49,5 +49,31 @@ class CleanupTest(unittest.TestCase):
             runner.with_memory_release(upstream, clear)()
 
 
+
+class Frames:  # stands in for a torch tensor: .cpu().numpy()
+    def __init__(self, array):
+        self.array = array
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self.array
+
+
+class SixteenBitTest(unittest.TestCase):
+    def test_rounds_to_16_bits_and_keeps_rgb_order(self):
+        import tempfile
+        import cv2
+        import numpy as np
+        frame = np.zeros((1, 2, 2, 3), np.float32)
+        frame[0, 0, 0] = (0.5, 0.25, 1.2)  # 1.2: out of range is clipped
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(runner.save_frames_16bit(Frames(frame), directory, 'f', start_index=7), 1)
+            back = cv2.imread(str(Path(directory) / 'f_000007.png'), cv2.IMREAD_UNCHANGED)
+        self.assertEqual(back.dtype, np.uint16)
+        self.assertEqual(back[0, 0].tolist(), [65535, 16384, 32768])  # BGR of round(x * 65535)
+
+
 if __name__ == '__main__':
     unittest.main()

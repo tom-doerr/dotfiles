@@ -64,6 +64,55 @@ class FullRenderTest(unittest.TestCase):
                 full.encode(source, frames[:-1], root / 'short.mkv', timeline, (160, 120), None)
             self.assertFalse((root / 'short.mkv').exists())
 
+    def test_master_keeps_more_than_8_bits_from_16_bit_pngs(self):
+        import cv2
+        import numpy as np
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source.mkv'
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=80x60:rate=24',
+                            '-f', 'lavfi', '-i', 'sine=duration=0.2', '-frames:v', '3', '-c:v', 'ffv1',
+                            '-c:a', 'libopus', str(source)], check=True)
+            ramp = np.linspace(0.2, 0.3, 160)  # ~26 steps at 8 bits, ~410 at 12
+            frame = np.round(np.broadcast_to(ramp[None, :, None], (120, 160, 3)) * 65535).astype(np.uint16)
+            frames = []
+            for i in range(3):
+                frames.append(root / f'frame_{i:06d}.png')
+                cv2.imwrite(str(frames[-1]), frame)
+            timeline = full.timestamps(full.probe(source))
+            master = root / 'master.mkv'
+            with (root / 'encode.log').open('w') as log:
+                full.encode(source, frames, master, timeline, (160, 120), log, full.HEVC_MASTER)
+            raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(master), '-frames:v', '1',
+                                           '-f', 'rawvideo', '-pix_fmt', 'gray16le', '-'])
+            row = np.frombuffer(raw, np.uint16).reshape(120, 160)[60]
+            self.assertGreater(len(np.unique(row)), 100)
+
+    def test_resume_cut_merge_and_truncated_last_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source.mkv'
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=24',
+                            '-frames:v', '30', '-c:v', 'libvpx-vp9', '-g', '12', str(source)], check=True)
+            full.cut_remaining(source, 17, 30, root / 'cut.mkv')  # mid-GOP start, verified frame-exact
+            with self.assertRaisesRegex(ValueError, 'expected 12'):
+                full.cut_remaining(source, 17, 29, root / 'cut2.mkv')  # wrong total is caught
+            main = root / 'job/frames/source'
+            main.mkdir(parents=True)
+            for i in range(5):
+                Image.new('RGB', (8, 8)).save(main / f'source_{i:06d}.png')
+            (main / 'source_000004.png').write_bytes((main / 'source_000004.png').read_bytes()[:30])
+            self.assertEqual(full.contiguous(main, 'source'), 4)  # the half-written frame is dropped
+            segment = root / 'job/segments/4/resume-000004'
+            segment.mkdir(parents=True)
+            for i in range(3):
+                Image.new('RGB', (8, 8)).save(segment / f'resume-000004_{i:06d}.png')
+            self.assertEqual(full.merge_segments(root / 'job', main, 'source'), 7)
+            self.assertFalse((root / 'job/segments/4').exists())
+            (main / 'source_000009.png').write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'gap'):
+                full.contiguous(main, 'source')
+
     def test_output_prefix_comes_from_project_directory(self):
         self.assertEqual(full.project_prefix(Path('/v/pink-hyhOSLsNIvY')), 'pink')
         # YouTube ids may contain '-', so the id is taken by length, not by the last dash.
