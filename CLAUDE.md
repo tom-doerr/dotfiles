@@ -285,7 +285,7 @@ several timescales, on top of a day/night shift whose timing is randomized; log 
 run time (not a pre-generated schedule) so the settings can be adjusted; feed nootropics' bayes graph.
 - **Image** = the day image (`~/Pictures/anime-girl.png`, blue) blended into the night image
   (`wallpaper-night.png` = the SAME picture with channels rotated B,R,G, red) by `night` 0..1. Evening fade
-  2 h from 22:00 + a random offset U(-90, +90) min (one draw per evening); morning fade 06:00-07:00 fixed.
+  2 h from 22:00 + a random offset U(-90, +90) min (one draw per evening); morning fade 1 h from 06:00 + U(-60, +60) min (one draw per morning, keyed at midnight; fixed 06:00-07:00 until Dec 21, user).
   Then in linear light (x^2.2) the blue/red gains and the chroma factor, then the Oct-2026 gamma curve.
   Sources are centre-cropped to the Dells' 9:16 first (1260x2240: swww's crop is then a no-op, 3x less work).
   Output `$XDG_RUNTIME_DIR/wallpaper-current.png` (tmpfs). **~1 s per render, re-rendered about every minute

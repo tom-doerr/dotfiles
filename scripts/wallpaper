@@ -16,7 +16,8 @@ target z (uniform unless WALLPAPER_POLICY is enabled) to the next; every leg's l
   blue        log2 of the blue/red gain ratio, on top of the day/night blend (+ = bluer)
   saturation  log2 of the chroma factor
 The evening fade (day -> night image over 2 h) starts at 22:00 + a random offset (U(-90, +90) min, one draw per
-evening); the morning fade 06:00-07:00 is fixed.  Every minute writes a row to life_analytics.wallpaper.minutes:
+evening); the morning fade (night -> day over 1 h) starts at 06:00 + U(-60, +60) min, one draw per morning (fixed
+06:00-07:00 until Dec 21 2026).  Every minute writes a row to life_analytics.wallpaper.minutes:
 the knobs, the shown image's measured light and whether the screen was on (not locked, a monitor's DPMS on).
 nootropics' bayes graph reads those rows (bayes_graph/ha_export.py).  Settings changes are kept as rows too.
 """
@@ -52,6 +53,7 @@ SETTINGS = {
             "saturation": {"20m": 0.2, "3h": 0.2, "2d": 0.2}},
     "fade_min": {"20m": [10, 60], "3h": [60, 360], "2d": [1440, 4320]},
     "fade": {"start_min": 1320, "minutes": 120, "jitter_min": 90},
+    "morning": {"start_min": 360, "minutes": 60, "jitter_min": 60},
 }
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS wallpaper;
@@ -173,19 +175,28 @@ def knobs(conn, s, now, state=None, f=None):
     return values, parts
 
 
-def fade_start(conn, s, day):
-    """The evening fade's start on `day`: start_min after midnight + jitter_min x z (z drawn once per evening)."""
-    noon = datetime.combine(day, datetime.min.time()) + timedelta(hours=12)
-    z = draw(conn, "fade", "evening", noon, noon + timedelta(days=1))
-    return datetime.combine(day, datetime.min.time()) + timedelta(minutes=s["fade"]["start_min"] + s["fade"]["jitter_min"] * z)
+def fade_start(conn, s, day, which="evening"):
+    """A fade's start on `day`: start_min after midnight + jitter_min x z, z drawn once per evening (the draw keyed at
+    noon) or morning (keyed at midnight)."""
+    midnight = datetime.combine(day, datetime.min.time())
+    key, cfg = (midnight + timedelta(hours=12), s["fade"]) if which == "evening" else (midnight, s["morning"])
+    z = draw(conn, "fade", which, key, key + timedelta(days=1))
+    return midnight + timedelta(minutes=cfg["start_min"] + cfg["jitter_min"] * z)
+
+
+def waking_day(conn, s, now):
+    """(the day whose morning fade has started by `now`, that fade's start): before today's morning fade, yesterday."""
+    start = fade_start(conn, s, now.date(), "morning")
+    if now >= start:
+        return now.date(), start
+    return now.date() - timedelta(days=1), fade_start(conn, s, now.date() - timedelta(days=1), "morning")
 
 
 def night(conn, s, now):
-    """0 = the day image, 1 = the night image: the evening fade (jittered) and the morning fade 06:00-07:00."""
-    h = now.hour + now.minute / 60
-    if 6 <= h < 7:
-        return 7 - h
-    day = now.date() if h >= 7 else now.date() - timedelta(days=1)
+    """0 = the day image, 1 = the night image: the morning fade (jittered, 1 h) and the evening fade (jittered, 2 h)."""
+    day, morning = waking_day(conn, s, now)
+    if now < morning + timedelta(minutes=s["morning"]["minutes"]):
+        return 1.0 - (now - morning) / timedelta(minutes=s["morning"]["minutes"])
     f = (now - fade_start(conn, s, day)) / timedelta(minutes=s["fade"]["minutes"])
     return min(max(f, 0.0), 1.0)
 
@@ -321,12 +332,17 @@ def status(conn):
     now = datetime.now()
     _, s = settings(conn)
     values, parts = knobs(conn, s, now)
-    day = now.date() if now.hour >= 7 else now.date() - timedelta(days=1)
+    day, morning = waking_day(conn, s, now)
     start = fade_start(conn, s, day)
-    offset = (start - datetime.combine(day, datetime.min.time())) / timedelta(minutes=1) - s["fade"]["start_min"]
+    midnight = datetime.combine(day, datetime.min.time())
+    offset = (start - midnight) / timedelta(minutes=1) - s["fade"]["start_min"]
+    upcoming = now.date() + timedelta(days=1) if day == now.date() else now.date()
+    morning = fade_start(conn, s, upcoming, "morning")                  # the next morning fade (drawn ahead if need be)
+    m_offset = (morning - datetime.combine(upcoming, datetime.min.time())) / timedelta(minutes=1) - s["morning"]["start_min"]
     on, locked = screen()
     print(f"{now:%Y-%m-%d %H:%M}  screen {'on' if on else 'off'}{' (locked)' if locked else ''}  "
-          f"night {night(conn, s, now):.2f}  evening fade from {start:%H:%M} ({offset:+.0f} min)")
+          f"night {night(conn, s, now):.2f}  next morning fade {morning:%a %H:%M} ({m_offset:+.0f} min)  "
+          f"evening fade from {start:%H:%M} ({offset:+.0f} min)")
     for d in DIMS:
         p = "  ".join(f"{k} {s['amp'][d][k] * z:+.2f}>{s['amp'][d][k] * z1:+.2f} {end:%a %H:%M}"
                       for k, (z, z1, end) in sorted(parts[d].items(), key=lambda kv: s["fade_min"][kv[0]]))
