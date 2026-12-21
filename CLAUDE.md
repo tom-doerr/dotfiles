@@ -185,6 +185,16 @@ Add local semantic search alongside existing ripgrep/fzf flows using a persisten
   Dell-specific. None of this is a modeset (unlike any monitorv2 change). `display-ddc-apply` (Dec 21,
   brightness + contrast only) was REPLACED by `display-set --restore` the same day.
 
+- **Spanned windows get fake fullscreen (Dec 21 2026, user: YouTube in the browser over all three
+  Dells).** `span-toggle` (Super+Ctrl+F) sets `setprop address:X sync_fullscreen 0` on the spanned
+  window and `unset`s it on restore. With sync off, a client's fullscreen request (YouTube `f`, F11)
+  changes only the CLIENT state (Hyprland 0.52 `CWindow::onUpdateState` →
+  `setWindowFullscreenClient`), so the page goes fullscreen INSIDE the 5184x3072 span instead of
+  jumping to one portrait Dell. A 1.65:1 video then nearly fills the 1.69:1 span; on YouTube's theater
+  page it used ~81 % of the span's area (screenshot: 2235x1355 of 2504x1484; header, title strip,
+  grey gutters and the 16:9 player's side bars took the rest). Unspanning while the page is
+  still fullscreen leaves Chromium fullscreen inside its tile until Esc.
+
 ### Keyboard
 - ZSA Voyager (compact split, no arrow keys)
 - Colemak DH layout

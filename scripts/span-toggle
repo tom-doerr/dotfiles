@@ -64,6 +64,8 @@ restore_saved() {
     if [ "$restore_focus" -eq 1 ] || [ "$saved_fs" -ne 0 ] || [ "$saved_fsc" -ne 0 ]; then
         hyprctl dispatch focuswindow "address:$restore_addr" >/dev/null
     fi
+    # Undo the span's fake fullscreen (sync_fullscreen 0, below): fullscreen requests act normally again.
+    hyprctl dispatch setprop "address:$restore_addr" sync_fullscreen unset >/dev/null
     if [ "$saved_fs" -ne 0 ] || [ "$saved_fsc" -ne 0 ]; then
         hyprctl dispatch fullscreenstate "$saved_fs $saved_fsc set" >/dev/null
     fi
@@ -127,3 +129,6 @@ fi
 hyprctl --batch "dispatch movewindowpixel exact $SX $SY,address:$addr; dispatch resizewindowpixel exact $SW $SH,address:$addr; dispatch alterzorder bottom,address:$addr" >/dev/null
 # alterzorder must not hand keyboard focus to whichever window was exposed.
 hyprctl dispatch focuswindow "address:$addr" >/dev/null
+# Fake fullscreen while spanned: a fullscreen request (YouTube `f`, F11) only tells the client it is
+# fullscreen; the window keeps the 3-monitor span instead of jumping to one portrait Dell.
+hyprctl dispatch setprop "address:$addr" sync_fullscreen 0 >/dev/null

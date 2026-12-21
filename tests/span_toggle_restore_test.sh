@@ -68,13 +68,15 @@ expected=$(printf '%s\n' \
   'dispatch setfloating address:0xabc' \
   '--batch dispatch movewindowpixel exact 0 2160,address:0xabc; dispatch resizewindowpixel exact 5184 3072,address:0xabc; dispatch alterzorder bottom,address:0xabc' \
   'dispatch focuswindow address:0xabc' \
+  'dispatch setprop address:0xabc sync_fullscreen 0' \
   'activewindow -j' \
   'clients -j' \
   'dispatch setfloating address:0xabc' \
   '--batch dispatch movewindowpixel exact 100 200,address:0xabc; dispatch resizewindowpixel exact 800 600,address:0xabc' \
   'dispatch movecursor 500 500' \
   'dispatch settiled address:0xabc' \
-  'dispatch focuswindow address:0xabc')
+  'dispatch focuswindow address:0xabc' \
+  'dispatch setprop address:0xabc sync_fullscreen unset')
 assert_log "$expected"
 
 [[ ! -e "$runtime/span-toggle/active" ]]
@@ -93,7 +95,8 @@ expected=$(printf '%s\n' \
   'clients -j' \
   'dispatch setfloating address:0xdef' \
   '--batch dispatch movewindowpixel exact 0 2160,address:0xdef; dispatch resizewindowpixel exact 5184 3072,address:0xdef; dispatch alterzorder bottom,address:0xdef' \
-  'dispatch focuswindow address:0xdef')
+  'dispatch focuswindow address:0xdef' \
+  'dispatch setprop address:0xdef sync_fullscreen 0')
 assert_log "$expected"
 [[ $(<"$runtime/span-toggle/active") == 0xdef ]]
 [[ $(<"$runtime/span-toggle/0xdef") == '0 0 0 300 400 700 500' ]]
@@ -114,11 +117,13 @@ expected=$(printf '%s\n' \
   '--batch dispatch movewindowpixel exact 100 200,address:0xabc; dispatch resizewindowpixel exact 800 600,address:0xabc' \
   'dispatch movecursor 500 500' \
   'dispatch settiled address:0xabc' \
+  'dispatch setprop address:0xabc sync_fullscreen unset' \
   'dispatch focuswindow address:0xdef' \
   'activewindow -j' \
   'dispatch setfloating address:0xdef' \
   '--batch dispatch movewindowpixel exact 0 2160,address:0xdef; dispatch resizewindowpixel exact 5184 3072,address:0xdef; dispatch alterzorder bottom,address:0xdef' \
-  'dispatch focuswindow address:0xdef')
+  'dispatch focuswindow address:0xdef' \
+  'dispatch setprop address:0xdef sync_fullscreen 0')
 assert_log "$expected"
 [[ $(<"$runtime/span-toggle/active") == 0xdef ]]
 [[ ! -e "$runtime/span-toggle/0xabc" ]]
@@ -140,6 +145,7 @@ expected=$(printf '%s\n' \
   'dispatch setfloating address:0xc00' \
   '--batch dispatch movewindowpixel exact 0 2160,address:0xc00; dispatch resizewindowpixel exact 5184 3072,address:0xc00; dispatch alterzorder bottom,address:0xc00' \
   'dispatch focuswindow address:0xc00' \
+  'dispatch setprop address:0xc00 sync_fullscreen 0' \
   'activewindow -j' \
   'clients -j' \
   'dispatch setfloating address:0xc00' \
@@ -147,6 +153,7 @@ expected=$(printf '%s\n' \
   'dispatch movecursor 1150 1300' \
   'dispatch settiled address:0xc00' \
   'dispatch focuswindow address:0xc00' \
+  'dispatch setprop address:0xc00 sync_fullscreen unset' \
   'dispatch fullscreenstate 2 2 set')
 assert_log "$expected"
 [[ ! -e "$runtime/span-toggle/active" ]]
