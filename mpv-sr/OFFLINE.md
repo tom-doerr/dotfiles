@@ -154,3 +154,37 @@ PYTHONDONTWRITEBYTECODE=1 python ~/git/dotfiles/tests/seedvr2_run_test.py
 PYTHONDONTWRITEBYTECODE=1 python ~/git/dotfiles/tests/seedvr2_full_test.py
 ffmpeg -v error -xerror -threads 2 -i compare-3x3.mp4 -f null -
 ```
+
+## 1080p sources to 2160p in a container, 2026-12-21
+
+Six music videos that YouTube serves at 1080p (one at 720p) were downloaded as
+VP9 format 616 (609 for the 720p one) plus Opus 251, each into
+`~/Videos/sr-compare/<name>-<YouTube id>/source.mkv`. `seedvr2_full.py` now takes
+`--scale`, `--batch-size`, `--chunk-size`, `--vae-tile` (tiled VAE encode and
+decode), `--python` and `--delete-frames`. It derives the output prefix from the
+project directory (`full/<name>-seedvr2-<model>-<scale>x.mkv`). The P!nk defaults
+and its completion records are unchanged.
+
+GPU jobs run through gpu-run, so the render runs in a container:
+`seedvr2.Dockerfile` builds `seedvr2-runner:ngc2601` (NGC PyTorch 26.01 + ffmpeg +
+the venv's diffusers/transformers pins; NGC ships no OpenCV). The container
+mounts `~/seedvr2-bench` (checkout + checkpoints), a checkout of this repo at
+`~/git/dotfiles-sr` (receives pushes with `receive.denyCurrentBranch
+updateInstead`) and the project directory. `seedvr2_queue.sh HOST MEM_GB
+'ARGS' PROJECT[:SCALE]...` runs one recorded gpu-run job per project and copies
+each verified output back.
+
+**A fragmented Spark fails the first CUDA allocation with "out of memory"**
+(no free order>=9 block for the context; spark-3 and spark-1 both did that
+morning). `SEEDVR2_COMPACT_GIB=16` makes `seedvr2_run.py` fault in a
+MADV_HUGEPAGE area, free it and create the context at once. The 16 GiB is
+idea-rank's hand-set value, not derived from anything.
+
+Probe (`probe-oops-CduA0TULnow`, 71 frames, 1920x1036 to 3840x2072, 3B, batch
+33, 1024 px VAE tiles, spark-3 GPU shared with the LTX renderer): **4,743 s =
+67 s per frame**, of which VAE encode 16 min, DiT 26 min and VAE decode 34 min.
+DiT peak 46.8 GB; spark-3's MemAvailable stayed at 0-4 GB for ~17 min of the DiT
+phase. 4K PNGs are ~7.5 MB each. The output passed all checks. At that rate the
+six videos (~35,000 frames) would take ~27 days; the user is judging the probe
+clip before deciding. If it goes ahead, declare `--mem` from the 47 GB peak (the
+probe declared 24) or lower the batch size.
