@@ -17,10 +17,30 @@ def with_memory_release(cleanup, clear_memory):
     return release
 
 
+def init_cuda_compacted(gib):
+    """A new GB10 CUDA context needs one contiguous order>=9 block; on a fragmented Spark it fails with
+    'out of memory' at the first allocation. Faulting in a MADV_HUGEPAGE area makes the kernel compact,
+    so free it and create the context at once (same method as idea-rank scripts/splat_test/gpu_init.py)."""
+    import mmap
+    import torch
+    huge = 2 << 20
+    area = mmap.mmap(-1, int(gib * 2**30) // huge * huge, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    area.madvise(mmap.MADV_HUGEPAGE)
+    for offset in range(0, len(area), huge):
+        area[offset] = 1
+    area.close()
+    torch.zeros(1, device='cuda')
+    torch.cuda.synchronize()
+    print(f'[runner] CUDA context created after compacting {gib} GiB', flush=True)
+
+
 def main():
     repo = Path.home() / 'seedvr2-bench/ComfyUI-SeedVR2_VideoUpscaler'
     # Set this before the dependency warmup imports torch, as the upstream CLI does.
     os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'backend:cudaMallocAsync')
+    compact_gib = float(os.environ.get('SEEDVR2_COMPACT_GIB', '0'))
+    if compact_gib:
+        init_cuda_compacted(compact_gib)
 
     # SeedVR2 installs a flash_attn stub. Warm these imports before that stub can
     # confuse transformers' package-metadata checks on systems without FlashAttention.
