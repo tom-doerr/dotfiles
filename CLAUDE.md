@@ -194,6 +194,7 @@ Add local semantic search alongside existing ripgrep/fzf flows using a persisten
   page it used ~81 % of the span's area (screenshot: 2235x1355 of 2504x1484; header, title strip,
   grey gutters and the 16:9 player's side bars took the rest). Unspanning while the page is
   still fullscreen leaves Chromium fullscreen inside its tile until Esc.
+  The remaining aspect bars: private Chromium extension `~/git/private/yt-fill` (`z` = fill/crop).
 
 ### Keyboard
 - ZSA Voyager (compact split, no arrow keys)
