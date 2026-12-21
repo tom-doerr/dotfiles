@@ -102,25 +102,45 @@ def encode(source, frames, output, timeline, size, log):
                 output_sha256=sha256(output))
 
 
+def project_prefix(root):
+    """Output name prefix: the project directory is '<name>-<11-character YouTube id>'."""
+    name = root.name
+    if len(name) < 13 or name[-12] != '-':
+        raise ValueError(f'Project directory must be named <name>-<YouTube id>: {root}')
+    return name[:-12]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('project', type=Path)
     parser.add_argument('--models', nargs='+', choices=['3b', '7b'], default=['3b', '7b'])
     parser.add_argument('--drop-caches', action='store_true')
+    parser.add_argument('--scale', type=int, default=2, help='integer upscale factor')
+    parser.add_argument('--batch-size', type=int, default=33, help='SeedVR2 frames per batch (4n+1)')
+    parser.add_argument('--chunk-size', type=int, default=91, help='frames loaded per streaming chunk')
+    parser.add_argument('--vae-tile', type=int, default=0,
+                        help='tile size for VAE encode and decode; 0 = untiled')
+    parser.add_argument('--python', default=str(Path.home() / 'seedvr2-bench/venv/bin/python'),
+                        help='interpreter with SeedVR2 dependencies (python3 inside the container)')
+    parser.add_argument('--delete-frames', action='store_true',
+                        help='delete the PNG frames once the output is validated and published')
     args = parser.parse_args()
+    if (args.batch_size - 1) % 4:
+        parser.error('--batch-size must be 4n+1')
     root = args.project.resolve()
+    prefix = project_prefix(root)
     source = root / 'source.mkv'
     work = root / 'work/seedvr-full'
     work.mkdir(parents=True, exist_ok=True)
     lock = (work / 'queue.lock').open('w')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     repo = Path.home() / 'seedvr2-bench/ComfyUI-SeedVR2_VideoUpscaler'
-    python = Path.home() / 'seedvr2-bench/venv/bin/python'
+    python = args.python
     runner = Path(__file__).with_name('seedvr2_run.py')
     source_info = probe(source)
     timeline = timestamps(source_info)
     stream = source_info['streams'][0]
-    size = (stream['width'] * 2, stream['height'] * 2)
+    size = (stream['width'] * args.scale, stream['height'] * args.scale)
     source_hash = sha256(source)
     queue_path = work / 'status.json'
     queue = dict(status='running', source=str(source), source_sha256=source_hash,
@@ -131,23 +151,27 @@ def main():
                  models={model: dict(status='queued', saved_frames=0) for model in args.models})
     save(queue_path, queue)
     metadata_path = root / 'comparison.json'
-    metadata = json.loads(metadata_path.read_text())
+    # comparison.json is written by the comparison workflow; a render-only project starts it here.
+    metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
     metadata['seedvr2_full_song_started'] = True
     metadata['seedvr2_full_song_status'] = str(queue_path.relative_to(root))
     save(metadata_path, metadata)
     for model in args.models:
         job = work / model
         job.mkdir(exist_ok=True)
-        output = root / f'full/pink-seedvr2-{model}-2x.mkv'
+        output = root / f'full/{prefix}-seedvr2-{model}-{args.scale}x.mkv'
         status = queue['models'][model]
         start = time.monotonic()
         try:
             checkpoint = repo / f'models/SEEDVR2/seedvr2_ema_{model}_fp16.safetensors'
             spec = dict(source_sha256=source_hash, model=checkpoint.name,
                         model_sha256=sha256(checkpoint), frames=len(timeline),
-                        batch_size=33, chunk_size=91, temporal_overlap=4, seed=42,
+                        batch_size=args.batch_size, chunk_size=args.chunk_size,
+                        temporal_overlap=4, seed=42,
                         resolution=size[1], attention='sdpa', color_correction='lab',
                         runner_sha256=sha256(runner))
+            if args.vae_tile:
+                spec['vae_tile'] = args.vae_tile
             complete = output.with_suffix('.json')
             if complete.exists():
                 previous = json.loads(complete.read_text())
@@ -176,9 +200,13 @@ def main():
                     subprocess.run(['sudo', '-n', 'drop-caches'], check=True)
                 command = [str(python), '-u', str(runner), str(source), '--output', str(frame_root),
                            '--output_format', 'png', '--dit_model', checkpoint.name,
-                           '--attention_mode', 'sdpa', '--resolution', str(size[1]), '--batch_size', '33',
-                           '--temporal_overlap', '4', '--chunk_size', '91', '--seed', '42',
+                           '--attention_mode', 'sdpa', '--resolution', str(size[1]),
+                           '--batch_size', str(args.batch_size), '--temporal_overlap', '4',
+                           '--chunk_size', str(args.chunk_size), '--seed', '42',
                            '--color_correction', 'lab', '--load_cap', str(len(timeline)), '--debug']
+                if args.vae_tile:
+                    command += ['--vae_encode_tiled', '--vae_encode_tile_size', str(args.vae_tile),
+                                '--vae_decode_tiled', '--vae_decode_tile_size', str(args.vae_tile)]
                 env = dict(os.environ, MALLOC_TRIM_THRESHOLD_='0', PYTHONDONTWRITEBYTECODE='1')
                 status.update(status='rendering', command=command,
                               started_at=datetime.now().astimezone().isoformat(), spec=spec,
@@ -213,6 +241,10 @@ def main():
             result.update(spec=spec, tooling_commit=queue['tooling_commit'],
                           elapsed_seconds=round(time.monotonic() - start, 2),
                           completed_at=datetime.now().astimezone().isoformat())
+            if args.delete_frames:
+                for path in frames:
+                    path.unlink()
+                result['frames_deleted'] = True
             save(complete, result)
             playlist = root / 'full-versions.m3u'
             entries = playlist.read_text().splitlines() if playlist.exists() else ['#EXTM3U']

@@ -64,6 +64,13 @@ class FullRenderTest(unittest.TestCase):
                 full.encode(source, frames[:-1], root / 'short.mkv', timeline, (160, 120), None)
             self.assertFalse((root / 'short.mkv').exists())
 
+    def test_output_prefix_comes_from_project_directory(self):
+        self.assertEqual(full.project_prefix(Path('/v/pink-hyhOSLsNIvY')), 'pink')
+        # YouTube ids may contain '-', so the id is taken by length, not by the last dash.
+        self.assertEqual(full.project_prefix(Path('/v/rihanna-sm-Kd-6HFQ_LUc')), 'rihanna-sm')
+        with self.assertRaisesRegex(ValueError, 'YouTube id'):
+            full.project_prefix(Path('/v/no_id_here'))
+
 
 if __name__ == '__main__':
     unittest.main()
