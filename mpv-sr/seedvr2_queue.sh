@@ -10,6 +10,9 @@
 set -uo pipefail
 host=$1 mem=$2 args=$3; shift 3
 gpu_run=${GPU_RUN:-$HOME/git/private/nas-infra/services/resource-control/gpu-run}
+# GPU_RUN_MODE: how gpu-run holds the host; default shared. A turn (the host for this job, the renderers stopped,
+# given back while the gate is shut or other jobs wait): GPU_RUN_MODE='--exclusive memory --gate CONSUMER'.
+read -ra mode <<<"${GPU_RUN_MODE:---shared}"
 tag=$(date +%m%d-%H%M)
 failed=0
 for item in "$@"; do
@@ -20,7 +23,7 @@ for item in "$@"; do
   # shellcheck disable=SC2086  # $args is a list of seedvr2_full.py options
   # --preemptible: low urgency, gives way to other GPU work and memory needs and resumes (seedvr2_full.py
   # continues at its first missing frame); --init so a stop reaches python (PID 1 ignores SIGTERM).
-  if "$gpu_run" --shared --mem "$mem" --preemptible "$host" "seedvr2-$project-$tag" \
+  if "$gpu_run" "${mode[@]}" --mem "$mem" --preemptible "$host" "seedvr2-$project-$tag" \
       "SeedVR2 full render $project ${scale}x (music video for the 4K desktop)" -- \
       --init --gpus all --ipc=host --user "$(id -u):$(id -g)" -e HOME="$HOME" -e PYTHONDONTWRITEBYTECODE=1 \
       -e SEEDVR2_COMPACT_GIB="${SEEDVR2_COMPACT_GIB:-16}" \

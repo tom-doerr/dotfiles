@@ -189,7 +189,19 @@ six videos (~35,000 frames) would take ~27 days; the user is judging the probe
 clip before deciding. If it goes ahead, declare `--mem` from the 47 GB peak (the
 probe declared 24) or lower the batch size.
 
-### The six-video queue (started 2026-12-21 07:05)
+### The six-video queue, 7B in turns (2026-12-24)
+
+The 3B queue below died on Dec 22 (CUDA context OOM at a restart; that now exits 75 = retry). User, Dec 24: switch to
+7B and give it the GPU first until all six are done, but hand the GPU back while an idea-rank priority session is
+active. Why turns, not sharing: a co-run benchmark (13 frames at 4K) took 641 s with the renderers stopped and 1,247 s
+next to them; the shared run got about a third of the GPU's time and drove free memory to 5 GB. Each video is a
+gpu-run turn (`GPU_RUN_MODE='--exclusive memory --gate <the turn consumer>'`, nas-infra resource-control README "A
+turn"): it holds the host with the renderers stopped, and gives way to priority sessions and waiting GPU jobs, then
+resumes as below. 7B batch 13: DiT peak 33.5 GB, ~38 s per new frame alone, ~15 days of turn time for all six.
+`seedvr2_run.py` deletes models in place on the GPU (upstream first copies them to the CPU, which only Apple's unified
+memory skips: 182 s per chunk for the 7B DiT on GB10, 14 GB of RAM left held).
+
+### The six-video queue (started 2026-12-21 07:05, 3B; died 2026-12-22)
 
 User: "please do all videos", as low-urgency work that gives way when the GPU is needed, encoded so it can be
 regraded or re-encoded later. `systemd --user` unit `seedvr2-queue` on spark-1 runs `seedvr2_queue.sh spark-3 26
