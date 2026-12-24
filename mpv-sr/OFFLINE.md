@@ -224,5 +224,12 @@ shortest first (Avril `:3`, 720p to 2160p). Each video is a `gpu-run --preemptib
 - **Batch 13 instead of 33** so the job fits spark-3's usual ~35 GB free (admission needs `--mem` + 8): the probe's
   47 GB DiT peak at batch 33 (9 latent frames) scaled to 4 latent frames gives the declared 26 GB. Estimate, check the
   log's `Peak` lines. Overlap 4 of 13 frames recomputes more than 4 of 33.
-- Models: no NVFP4 build of SeedVR2 exists (Dec 2026); fp8/GGUF variants trade quality, and the node upcasts them
-  for compute on GB10, so fp16 stays. Half of the time is the VAE (bf16 convolutions), which a DiT quant does not touch.
+- Models: the checkpoints in use are all fp16 (every tensor F16: 3B 6.8 GB, 7B 16.5 GB, VAE 0.5 GB); at run time the
+  DiT weights stay fp16, the VAE is cast to bf16 and all compute is bf16. **Correction (Dec 24): NVFP4 builds DO
+  exist.** The earlier "no NVFP4 build of SeedVR2 exists" came from a web search that missed the Hugging Face listings.
+  `Comfy-Org/SeedVR2` (Jun 2026) packages 3B / 7B / 7B-sharp as fp16, fp8_e4m3fn, mxfp8, int8_convrot and nvfp4 (7B
+  nvfp4 4.76 GB), for ComfyUI's native SeedVR2 (v0.28+). This node (numz, 4490bd1) cannot load them, and it is
+  unmaintained since Nov 26 2026: upstream closed its NVFP4 / INT8 / MXFP8 PRs unmerged in favour of native ComfyUI.
+  Community `*/SeedVR2_comfyUI-nvfp4_mixed` (Mar 2026) is marked experimental by its own author. Untested here: NVFP4
+  speed on GB10 (sm_121) and its quality. A DiT quant leaves the VAE alone: in a 7B turn the DiT is 74 of 322 s per
+  batch, VAE decode 191 s and encode 57 s.
