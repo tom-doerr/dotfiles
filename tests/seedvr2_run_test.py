@@ -50,6 +50,14 @@ class CleanupTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'cleanup failed'):
             runner.with_memory_release(upstream, clear)()
 
+    def test_skips_only_the_copy_before_deletion(self):
+        moves = []
+        move = runner.without_move_before_delete(lambda **kwargs: moves.append(kwargs['reason']) or 'moved')
+        self.assertIsNone(move(model=Model(), reason='releasing GPU memory'))
+        self.assertEqual(move(model=Model(), reason='model caching'), 'moved')
+        self.assertEqual(move(model=Model(), reason='DiT upscaling'), 'moved')
+        self.assertEqual(moves, ['model caching', 'DiT upscaling'])
+
 
 
 class Frames:  # stands in for a torch tensor: .cpu().numpy()

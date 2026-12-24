@@ -17,6 +17,18 @@ def with_memory_release(cleanup, clear_memory):
     return release
 
 
+def without_move_before_delete(move):
+    """Upstream copies a model to the CPU just before deleting it (reason 'releasing GPU memory'), and skips
+    that only on Apple's unified memory. GB10 is unified too: for the 7B DiT the copy took 182 s per chunk
+    and left 14 GB of CPU RAM held. release_model_memory frees CUDA weights in place without it."""
+    @wraps(move)
+    def maybe_move(*args, reason=None, **kwargs):
+        if reason == 'releasing GPU memory':
+            return None
+        return move(*args, reason=reason, **kwargs)
+    return maybe_move
+
+
 def save_frames_16bit(frames_tensor, output_dir, base_name, start_index=0):
     """Replaces upstream save_frames_to_image: 16-bit PNG, rounded. Upstream writes
     (x * 255).astype(uint8), which drops the float output to 8 bits and truncates (half a step dark)."""
@@ -86,6 +98,9 @@ def main():
         original = getattr(generation_phases, name)
         setattr(generation_phases, name, with_memory_release(original, clear_memory))
     print('[runner] enabled allocator cleanup after DiT and VAE disposal', flush=True)
+    from src.optimization import memory_manager
+    memory_manager.manage_model_device = without_move_before_delete(memory_manager.manage_model_device)
+    print('[runner] models are deleted on the GPU without a copy to the CPU first', flush=True)
     sys.argv[0] = str(repo / 'inference_cli.py')
     # Load the CLI without running it, so its PNG writer can be replaced first.
     cli = runpy.run_path(sys.argv[0], run_name='seedvr2_cli')
