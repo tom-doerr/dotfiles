@@ -46,8 +46,15 @@ def init_cuda_compacted(gib):
     for offset in range(0, len(area), huge):
         area[offset] = 1
     area.close()
-    torch.zeros(1, device='cuda')
-    torch.cuda.synchronize()
+    try:
+        torch.zeros(1, device='cuda')
+        torch.cuda.synchronize()
+    except torch.AcceleratorError as error:
+        if 'out of memory' not in str(error):
+            raise
+        # Nothing started yet: EX_TEMPFAIL tells the caller to try again later, not that the render failed.
+        print(f'[runner] no CUDA context after compacting {gib} GiB (fragmented memory): {error}', flush=True)
+        raise SystemExit(os.EX_TEMPFAIL)
     print(f'[runner] CUDA context created after compacting {gib} GiB', flush=True)
 
 

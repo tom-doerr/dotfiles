@@ -13,6 +13,10 @@ import subprocess
 import time
 
 
+class NotStarted(Exception):
+    """The runner exited EX_TEMPFAIL before rendering (no CUDA context yet): try again later."""
+
+
 def save(path, value):
     temp = path.with_suffix(path.suffix + '.tmp')
     temp.write_text(json.dumps(value, indent=2) + '\n')
@@ -318,6 +322,8 @@ def main():
                                       elapsed_seconds=round(time.monotonic() - start, 1))
                         save(queue_path, queue)
                         time.sleep(30)
+                    if proc.returncode == os.EX_TEMPFAIL:
+                        raise NotStarted(f'Runner could not start; see {job / "inference.log"}')
                     if proc.returncode:
                         raise RuntimeError(f'Inference exited {proc.returncode}; see {job / "inference.log"}')
                 if merge_segments(job, frame_dir, source.stem) != len(timeline):
@@ -365,6 +371,9 @@ def main():
             save(metadata, data)
             status.update(status='completed', output=str(output), elapsed_seconds=result['elapsed_seconds'])
             print(f'{model}: validated and published {output}', flush=True)
+        except NotStarted as error:
+            status.update(status='not_started', error=str(error))
+            print(f'{model}: {error}', flush=True)
         except Exception as error:
             status.update(status='failed', error=str(error))
             print(f'{model}: {error}', flush=True)
@@ -373,6 +382,8 @@ def main():
     queue['finished_at'] = datetime.now().astimezone().isoformat()
     save(queue_path, queue)
     print(f'Queue {queue["status"]}', flush=True)
+    if any(s['status'] == 'not_started' for s in queue['models'].values()):
+        raise SystemExit(os.EX_TEMPFAIL)
     raise SystemExit(0 if queue['status'] == 'completed' else 1)
 
 

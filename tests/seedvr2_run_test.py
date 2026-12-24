@@ -1,7 +1,9 @@
 """Check cleanup ordering and cached-object preservation without loading models."""
 import importlib.util
+import os
 from pathlib import Path
 import unittest
+import unittest.mock
 import weakref
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'mpv-sr/seedvr2_run.py'
@@ -73,6 +75,32 @@ class SixteenBitTest(unittest.TestCase):
             back = cv2.imread(str(Path(directory) / 'f_000007.png'), cv2.IMREAD_UNCHANGED)
         self.assertEqual(back.dtype, np.uint16)
         self.assertEqual(back[0, 0].tolist(), [65535, 16384, 32768])  # BGR of round(x * 65535)
+
+
+class FakeTorch:  # context creation fails as on a fragmented GB10
+    class AcceleratorError(RuntimeError):
+        pass
+
+    def __init__(self, message):
+        self.message = message
+
+    def zeros(self, *args, **kwargs):
+        raise self.AcceleratorError(self.message)
+
+
+class CudaInitTest(unittest.TestCase):
+    def run_init(self, message):
+        with unittest.mock.patch.dict('sys.modules', torch=FakeTorch(message)):
+            runner.init_cuda_compacted(0.01)
+
+    def test_out_of_memory_at_context_creation_means_try_again(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.run_init('CUDA error: out of memory')
+        self.assertEqual(stop.exception.code, os.EX_TEMPFAIL)
+
+    def test_other_cuda_errors_still_fail(self):
+        with self.assertRaises(FakeTorch.AcceleratorError):
+            self.run_init('CUDA error: no kernel image is available')
 
 
 if __name__ == '__main__':
