@@ -57,6 +57,10 @@ alpha-blending = linear-corrected
 
 scrollback-limit = 10000000
 
+# One line per wheel notch (default discrete:3). User, Dec 24 2026: the Voyager's FINE_SCROLL key sends
+# single notches and should move one line; normal drag scroll is 3x slower here as a result.
+mouse-scroll-multiplier = precision:1,discrete:1
+
 background-opacity = 0
 
 # Blur handled by Hyprland compositor instead (background-blur-radius deprecated)
