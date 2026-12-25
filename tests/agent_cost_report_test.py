@@ -243,7 +243,7 @@ def test_codex_payload_without_rate_limit_is_rejected(monkeypatch, tmp_path):
     """An expired token answers with a JSON body too; it must raise, not cache."""
     class FakeRun:
         returncode = 0
-        stdout = '{"detail": "Could not parse your authentication token."}'
+        stdout = '{"detail": "Could not parse your authentication token."}' + "\n200 "
         stderr = ""
     monkeypatch.setattr(au.subprocess, "run", lambda *a, **k: FakeRun())
     auth = tmp_path / "auth.json"
@@ -257,7 +257,7 @@ def test_bearer_tokens_go_to_curl_on_stdin_not_argv(monkeypatch):
     seen = {}
     class FakeRun:
         returncode = 0
-        stdout = "{}"
+        stdout = "{}\n200 "
         stderr = ""
     def fake_run(args, **kwargs):
         seen["argv"], seen["input"] = args, kwargs.get("input")
@@ -284,6 +284,27 @@ def test_failed_fetch_never_falls_back_to_an_old_payload(monkeypatch, tmp_path):
 def _entry(percent, resets_in_seconds, window):
     return {"label": "7d", "percent": percent, "severity": "normal",
             "window_seconds": window, "resets_at": time.time() + resets_in_seconds}
+
+
+def test_retry_after_is_honoured_by_both_rows(monkeypatch, tmp_path):
+    """HTTP 429 with Retry-After: nobody asks again before that time, then one request does."""
+    calls, now = [], [1000.0]
+
+    class Refused:
+        returncode, stdout = 0, '{"error": {"type": "rate_limit_error"}}\n429 600'
+
+    def fetch():
+        calls.append(now[0])
+        return au.fetch_json("https://example.invalid/usage", {})
+
+    monkeypatch.setattr(au, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(au.time, "time", lambda: now[0])
+    monkeypatch.setattr(au.subprocess, "run", lambda *a, **k: Refused)
+    for at in (1000.0, 1300.0, 1599.0, 1600.0):
+        now[0] = at
+        with pytest.raises(au.RateLimited, match="next try"):
+            au.cached_payload("claude", fetch, max_age=240)
+    assert calls == [1000.0, 1600.0]
 
 
 def test_elapsed_percent_from_reset_time_and_window():
@@ -345,7 +366,7 @@ def test_error_payload_is_rejected_not_cached(monkeypatch, tmp_path):
     caching that made every bar vanish with no problem reported."""
     class FakeRun:
         returncode = 0
-        stdout = '{"error": {"type": "rate_limit_error", "message": "Rate limited."}}'
+        stdout = '{"error": {"type": "rate_limit_error", "message": "Rate limited."}}\n200 '
         stderr = ""
     monkeypatch.setattr(au.subprocess, "run", lambda *a, **k: FakeRun())
     creds = tmp_path / "credentials.json"

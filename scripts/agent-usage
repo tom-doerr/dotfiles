@@ -52,17 +52,29 @@ COL_DIM, COL_WARN, COL_CRIT, COL_OK = "#6272a4", "#f1fa8c", "#ff5555", "#50fa7b"
 # --------------------------------------------------------------------------- sources
 
 
+class RateLimited(RuntimeError):
+    """The server refused and said when to ask again (`until`, epoch seconds)."""
+
+    def __init__(self, until: float):
+        super().__init__(f"rate limited, next try {datetime.fromtimestamp(until):%H:%M}")
+        self.until = until
+
+
 def fetch_json(url: str, headers: dict[str, str], timeout: int = 15) -> dict:
     """GET `url`. The headers carry bearer tokens, so curl reads them from stdin
     (`-H @-`), never from its command line, where `ps` would show them."""
     out = subprocess.run(
-        ["curl", "-sS", "-m", str(timeout), "-H", "@-", url],
+        ["curl", "-sS", "-m", str(timeout), "-H", "@-", "-w", "\n%{http_code} %header{retry-after}", url],
         input="".join(f"{k}: {v}\n" for k, v in headers.items()),
         capture_output=True, text=True, timeout=timeout + 5,
     )
     if out.returncode != 0:
         raise RuntimeError(f"curl exit {out.returncode}")
-    return json.loads(out.stdout)
+    body, _, status = out.stdout.rpartition("\n")
+    code, _, wait = status.partition(" ")
+    if code == "429" and wait.strip().isdigit():
+        raise RateLimited(time.time() + int(wait))
+    return json.loads(body)
 
 
 def claude_usage(timeout: int = 15) -> dict:
@@ -401,7 +413,15 @@ def read_or_fetch(name, fetch, max_age):
             return cached["payload"]
     except (OSError, ValueError, KeyError):
         pass  # no usable cache: fetch
-    payload = fetch()
+    # While refused there is no fresh cache to share, so both rows would ask, twice the normal rate.
+    refused = STATE_DIR / f"{name}.refused-until"
+    if refused.exists() and time.time() < (until := float(refused.read_text())):
+        raise RateLimited(until)
+    try:
+        payload = fetch()
+    except RateLimited as err:
+        atomic_write(refused, str(err.until))
+        raise
     now = time.time()
     snapshot = planning(payload, now) if name == "codex" else {"fetched_at": now}
     atomic_write(state, json.dumps(dict(snapshot, payload=payload)))

@@ -1007,7 +1007,8 @@ app-server daemon re-opening threads, a fresh session) has no block at all, so t
 it returned `{"error":{"type":"rate_limit_error"}}` with status 200, which cached as a valid payload
 and made every Claude bar SILENTLY VANISH. So each fetch function rejects a payload without its key
 (`limits` / `rate_limit`), an empty bar list counts as a failure, and polling is ~1 request per
-source per 5 min. Colour = proximity, not activity: ≥70 % yellow, ≥90 % red, plus the server's own
+source per 5 min. **Since Dec 25 2026 a 429 with `Retry-After` is honoured** (`<source>.refused-until` in the
+state dir): neither row asks before that time, and the tooltip names the next try. Colour = proximity, not activity: ≥70 % yellow, ≥90 % red, plus the server's own
 `severity` (Codex: `limit_reached` → critical). A nonzero percent always lights ≥1 cell (a 3 % bar
 that renders empty reads as "no data"). Unknown `limits[].kind` values are SKIPPED, never guessed
 into a bar.
