@@ -55,13 +55,20 @@ static int release(int n) {   // -> blocks left in the reserve, -1 = no answer
     return left;
 }
 
-static int big_free(void) {   // free blocks of order >= 9 in zone Normal
-    char b[4096]; int n = 0, sum = 0; FILE *f = fopen("/proc/buddyinfo", "re");
+static int big_free(long *dma_pages) {   // -> free blocks of order >= 9 in zone Normal; dma_pages: pages in such blocks of zone DMA
+    char b[4096], *p, *e; int sum = -1; FILE *f = fopen("/proc/buddyinfo", "re");
     if (!f) return -1;
+    *dma_pages = 0;
     while (fgets(b, sizeof b, f)) {
-        char *p = strstr(b, "Normal"); if (!p) continue;
-        p += 6; char *e; n = 0;
-        for (;; n++) { long v = strtol(p, &e, 10); if (e == p) break; if (n >= 9) sum += v; p = e; }
+        int normal = (p = strstr(b, "Normal")) != NULL;
+        if (normal) sum = 0, p += 6;
+        else if ((p = strstr(b, "DMA "))) p += 3;
+        else continue;
+        for (int order = 0;; order++, p = e) {
+            long v = strtol(p, &e, 10);
+            if (e == p) break;
+            if (order >= 9) { if (normal) sum += v; else *dma_pages += v << order; }
+        }
     }
     fclose(f);
     return sum;
@@ -74,10 +81,14 @@ int ioctl(int fd, unsigned long req, ...) {
     struct alloc48 *o = p;
     double t0 = now(); int freed = 0, left = -1, seen = -1;
     if (o->cls == GR_FIRST) {     // first graphics object on a channel: the driver allocates the context's 2 MiB block now
-        while ((seen = big_free()) == 0 && freed < TRIES) {
+        long dma, dma0;
+        seen = big_free(&dma0);
+        for (int tries = 0; seen == 0 && tries < TRIES; tries++, dma0 = dma) {
             if ((left = release(1)) < 0) break;   // no answer from the reserve
             freed++;
             if (left == 0) break;                 // reserve empty
+            seen = big_free(&dma);
+            if (dma > dma0) tries = -1;           // that was a block of zone DMA, which the driver cannot use: start counting again
         }
     }
     double t1 = now();
