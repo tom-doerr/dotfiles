@@ -112,7 +112,7 @@ def codex_usage(timeout: int = 15) -> dict:
     if not isinstance(payload.get("rate_limit"), dict):
         raise RuntimeError("invalid Codex usage response (check authentication token)")
     limits = payload["rate_limit"]
-    result = {"limit_reached": limits.get("limit_reached")}
+    result = {"limit_reached": limits.get("limit_reached"), "promo": payload.get("promo")}
     for key in ("primary_window", "secondary_window"):
         if win := limits.get(key):
             result[key] = {k: win[k] for k in ("used_percent", "limit_window_seconds", "reset_at")}
