@@ -195,6 +195,28 @@ Add local semantic search alongside existing ripgrep/fzf flows using a persisten
   grey gutters and the 16:9 player's side bars took the rest). Unspanning while the page is
   still fullscreen leaves Chromium fullscreen inside its tile until Esc.
   The remaining aspect bars: private Chromium extension `~/git/private/yt-fill` (`z` = fill/crop).
+- **Bezel compensation for mpv across the three Dells (Dec 26 2026, user: hide what is behind the
+  bezels instead of continuing the picture on the next panel).** `mpv-sr/bezel.lua`, symlinked into
+  `~/.config/mpv/scripts/` (so plain mpv and mpv-sr both load it, once). Active while the window's
+  aspect = three panels side by side (`yt-span`, or Super+Ctrl+F on any mpv). It lays the video out on
+  a virtual canvas = panels + both gaps, drops the source columns behind each gap with a GENERATED
+  MAIN-hook shader (whole-texel copy, `~~cache/bezel/bezel-<w>-<a>+<n>….glsl`, guarded by `WHEN
+  HOOKED.w`), and sizes/places the narrower image with `video-scale-x/y` + `video-pan-x`. Not
+  `video-aspect-override`: mpv applies that in the DECODER wrapper (`f_decoder_wrapper.c`
+  `fix_image_params`), so every change would reach the vf chain and restart mpv-sr's upscaler. While
+  active it drives panscan itself (w / W / e = fill), restores the user's zoom/pan/scale/panscan when
+  it lets go. Keys: Ctrl+b on/off, Ctrl+[ / Ctrl+] both gaps -/+2 panel px, Ctrl+{ / Ctrl+} right gap
+  only; saved to `~/.config/mpv/script-opts/bezel.conf`. Default gap 115 panel px = Dell's frame
+  (353.51 - 335.664 mm) / 0.1554 mm per px, air gap NOT included: calibrate with `bezel-calibrate`
+  (= yt-span on `bezel_pattern.py`'s 45° grid; lines must run straight across the bezels).
+  **Why not Hyprland:** no bezel option, and gaps between monitors in the layout make the cursor stick at
+  each bezel (`CPointerManager::closestValid` clamps to the NEAREST monitor) + a monitor-position change
+  re-applies all three outputs (modeset risk) and shifts every saved geometry. Chromium/YouTube spans
+  (span-toggle) get no compensation; play those through `yt-span` instead.
+  Geometry check (Python port of the Lua + mpv's `aspect.c` rect math): every window column shows the
+  model's source column within ~1 source px, except 1-2 columns right at a seam (rounding).
+  **Untested on screen as of writing; unverified: whether libplacebo runs MAIN hooks before or after
+  mpv's crop (fill > 0 crops the sides; if the lines break only with fill, that is why).**
 
 ### Keyboard
 - ZSA Voyager (compact split, no arrow keys)

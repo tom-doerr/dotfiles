@@ -1,0 +1,8 @@
+#!/bin/sh
+# Show bezel_pattern.py's image across the three monitors (yt-span) to set bezel.lua's gaps.
+set -eu
+dir=$(dirname "$(readlink -f "$0")")
+img="${XDG_CACHE_HOME:-$HOME/.cache}/mpv/bezel/pattern.png"
+mkdir -p "$(dirname "$img")"
+[ -s "$img" ] || python3 "$dir/bezel_pattern.py" "$img"
+exec "$HOME/.local/bin/yt-span" "$img" --image-display-duration=inf
