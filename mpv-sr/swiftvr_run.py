@@ -72,6 +72,9 @@ def main():
     parser.add_argument('--clip-len', type=int, default=DEFAULT_CLIP)
     parser.add_argument('--decoder-dtype', choices=['bfloat16', 'float32'], default='float32',
                         help='float32: smooth output above 8 bits (bfloat16 steps are 1/256 between 0.5 and 1)')
+    parser.add_argument('--cudnn-autotune', action=argparse.BooleanOptionalAction, default=False,
+                        help='time every cuDNN algorithm per new shape (SwiftVR default); with the float32 '
+                             'decoder that took ~570 s per start and MemAvailable down to 3 GiB')
     args = parser.parse_args()
     if args.clip_len % 4:
         parser.error('--clip-len must be a multiple of 4')
@@ -148,12 +151,14 @@ def main():
     start = time.time()
     pipe = SwiftVRPipeline.from_pretrained(str(args.root / 'checkpoints')).to(
         'cuda', dtype='bfloat16', attention_backend='sdpa')
+    torch.backends.cudnn.benchmark = args.cudnn_autotune  # .to() switched it on
     if args.decoder_dtype == 'float32':
         pipe.reae.decoder.float()
         decode = pipe.tae_stream.decode_chunk_fixed
         pipe.tae_stream.decode_chunk_fixed = lambda z, spec: decode(z.float(), spec)
     print(f'[runner] SwiftVR loaded in {time.time() - start:.1f} s; decoder {args.decoder_dtype}, '
-          f'clip {args.clip_len}, {args.frames} frames (+{total - args.frames} padding), skip {args.skip}', flush=True)
+          f'clip {args.clip_len}, cudnn autotune {args.cudnn_autotune}, '
+          f'{args.frames} frames (+{total - args.frames} padding), skip {args.skip}', flush=True)
     lq_h, lq_w = height + pad_y, width + pad_x
     out_h, out_w, out_pad_h, out_pad_w = pipe._target_size(lq_h, lq_w, None, args.scale)
     _, seconds = runner.run_pipeline(
