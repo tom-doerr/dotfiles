@@ -11,6 +11,7 @@ video through it) and pydeps/ (imageio, which io.py also imports).
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -161,8 +162,16 @@ def main():
     torch.backends.cudnn.benchmark = args.cudnn_autotune  # .to() switched it on
     if args.decoder_dtype == 'float32':
         pipe.reae.decoder.float()
-        decode = pipe.tae_stream.decode_chunk_fixed
-        pipe.tae_stream.decode_chunk_fixed = lambda z, spec: decode(z.float(), spec)
+    decode = pipe.tae_stream.decode_chunk_fixed
+
+    def decode_per_latent(z, spec):
+        """One latent frame per decoder call. The decoder is per-frame 2D blocks plus MemBlocks that carry the
+        previous frame in its state, so the frames are the same while its full-resolution activations shrink by
+        the chunk's latent count (fp32, whole first chunk: ~52 GB peak)."""
+        z = z.float() if args.decoder_dtype == 'float32' else z
+        return torch.cat([decode(piece, dataclasses.replace(spec, is_first_decode=spec.is_first_decode and not k))
+                          for k, piece in enumerate(z.split(1, dim=1))], dim=1)
+    pipe.tae_stream.decode_chunk_fixed = decode_per_latent
     print(f'[runner] SwiftVR loaded in {time.time() - start:.1f} s; decoder {args.decoder_dtype}, '
           f'clip {args.clip_len}, cudnn autotune {args.cudnn_autotune}, '
           f'{args.frames} frames (+{total - args.frames} padding), skip {args.skip}', flush=True)
