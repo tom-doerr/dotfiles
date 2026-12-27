@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import threading
 import time
@@ -124,7 +125,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     stem, keep_h, keep_w = args.input.stem, height * args.scale, width * args.scale
     pool = ThreadPoolExecutor(PNG_THREADS)
-    written = [0]
+    written = [0, 0]  # frames, bytes
 
     def encode_png(frame_chw):
         ok, data = cv2.imencode('.png', to_16bit_bgr(frame_chw[:, :keep_h, :keep_w]),
@@ -143,7 +144,13 @@ def main():
             temp = path.with_name(path.name + '.tmp')
             temp.write_bytes(data.tobytes())
             temp.rename(path)
+            written[1] += data.nbytes
         written[0] += len(wanted)
+        if wanted:  # stop before the disk fills: the frames left, at the size measured so far
+            left = args.frames - 1 - wanted[-1][0]
+            need, free = left * written[1] / written[0], shutil.disk_usage(out_dir).free
+            if free < need:
+                raise OSError(f'{free / 1e9:.0f} GB free, the {left} frames left need ~{need / 1e9:.0f} GB')
         return len(wanted), len(indices)
 
     runner.iter_video_clips_fixed_scheme = clips
