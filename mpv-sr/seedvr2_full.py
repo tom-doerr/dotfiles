@@ -188,7 +188,10 @@ def project_prefix(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('project', type=Path)
-    parser.add_argument('--models', nargs='+', choices=['3b', '7b'], default=['3b', '7b'])
+    parser.add_argument('--models', nargs='+', choices=['3b', '7b', 'swiftvr'], default=['3b', '7b'])
+    parser.add_argument('--swiftvr-root', type=Path, default=Path.home() / 'swiftvr',
+                        help='SwiftVR code + weights (swiftvr_run.py docstring)')
+    parser.add_argument('--clip-len', type=int, default=8, help='SwiftVR frames per chunk (4n)')
     parser.add_argument('--drop-caches', action='store_true')
     parser.add_argument('--scale', type=int, default=2, help='integer upscale factor')
     parser.add_argument('--batch-size', type=int, default=33, help='SeedVR2 frames per batch (4n+1)')
@@ -214,6 +217,7 @@ def main():
     repo = Path.home() / 'seedvr2-bench/ComfyUI-SeedVR2_VideoUpscaler'
     python = args.python
     runner = Path(__file__).with_name('seedvr2_run.py')
+    swift_runner = Path(__file__).with_name('swiftvr_run.py')
     source_info = probe(source)
     timeline = timestamps(source_info)
     stream = source_info['streams'][0]
@@ -236,21 +240,33 @@ def main():
     for model in args.models:
         job = work / model
         job.mkdir(exist_ok=True)
-        output = root / f'full/{prefix}-seedvr2-{model}-{args.scale}x.mkv'
+        swift = model == 'swiftvr'
+        name = 'swiftvr' if swift else f'seedvr2-{model}'
+        output = root / f'full/{prefix}-{name}-{args.scale}x.mkv'
         status = queue['models'][model]
         start = time.monotonic()
         try:
-            checkpoint = repo / f'models/SEEDVR2/seedvr2_ema_{model}_fp16.safetensors'
-            spec = dict(source_sha256=source_hash, model=checkpoint.name,
-                        model_sha256=sha256(checkpoint), frames=len(timeline),
-                        batch_size=args.batch_size, chunk_size=args.chunk_size,
-                        temporal_overlap=4, seed=42,
-                        resolution=size[1], attention='sdpa', color_correction='lab',
-                        runner_sha256=sha256(runner))
-            if args.vae_tile:
-                spec['vae_tile'] = args.vae_tile
-            if args.archive:
-                spec['png_bits'] = 16
+            # A resume restarts SwiftVR's causal state: re-run one first chunk before the first missing frame.
+            warmup = args.clip_len + 4
+            if swift:
+                weights = args.swiftvr_root / 'checkpoints'
+                spec = dict(source_sha256=source_hash, model='swiftvr',
+                            model_sha256=sha256(weights / 'transformer/diffusion_pytorch_model.safetensors'),
+                            reae_sha256=sha256(weights / 'reae.safetensors'), frames=len(timeline),
+                            clip_len=args.clip_len, scale=args.scale, decoder_dtype='float32', png_bits=16,
+                            resume_warmup=warmup, runner_sha256=sha256(swift_runner))
+            else:
+                checkpoint = repo / f'models/SEEDVR2/seedvr2_ema_{model}_fp16.safetensors'
+                spec = dict(source_sha256=source_hash, model=checkpoint.name,
+                            model_sha256=sha256(checkpoint), frames=len(timeline),
+                            batch_size=args.batch_size, chunk_size=args.chunk_size,
+                            temporal_overlap=4, seed=42,
+                            resolution=size[1], attention='sdpa', color_correction='lab',
+                            runner_sha256=sha256(runner))
+                if args.vae_tile:
+                    spec['vae_tile'] = args.vae_tile
+                if args.archive:
+                    spec['png_bits'] = 16
             complete = output.with_suffix('.json')
             if complete.exists():
                 previous = json.loads(complete.read_text())
@@ -280,12 +296,13 @@ def main():
                     save(partial_spec, spec)
                 done = merge_segments(job, frame_dir, source.stem)
                 render_input, render_root, watch = source, frame_root, frame_dir
+                skip = min(done, warmup) if swift else 0  # cut starts this many frames early, outputs dropped
                 if done:
                     segment = job / 'segments' / str(done)
                     segment.mkdir(parents=True)
                     render_input = segment / f'resume-{done:06d}.mkv'
                     print(f'{model}: resuming at frame {done}', flush=True)
-                    cut_remaining(source, done, len(timeline), render_input)
+                    cut_remaining(source, done - skip, len(timeline), render_input)
                     render_root, watch = segment, segment / render_input.stem
                 if args.drop_caches:
                     session = subprocess.check_output([
@@ -293,13 +310,18 @@ def main():
                     if session != 'base':
                         raise RuntimeError('sudo drop-caches must run in tmux base')
                     subprocess.run(['sudo', '-n', 'drop-caches'], check=True)
-                command = [str(python), '-u', str(runner), str(render_input), '--output', str(render_root),
-                           '--output_format', 'png', '--dit_model', checkpoint.name,
-                           '--attention_mode', 'sdpa', '--resolution', str(size[1]),
-                           '--batch_size', str(args.batch_size), '--temporal_overlap', '4',
-                           '--chunk_size', str(args.chunk_size), '--seed', '42',
-                           '--color_correction', 'lab', '--load_cap', str(len(timeline) - done), '--debug']
-                if args.vae_tile:
+                if swift:
+                    command = [str(python), '-u', str(swift_runner), str(render_input), '--output', str(render_root),
+                               '--root', str(args.swiftvr_root), '--frames', str(len(timeline) - done + skip),
+                               '--skip', str(skip), '--scale', str(args.scale), '--clip-len', str(args.clip_len)]
+                else:
+                    command = [str(python), '-u', str(runner), str(render_input), '--output', str(render_root),
+                               '--output_format', 'png', '--dit_model', checkpoint.name,
+                               '--attention_mode', 'sdpa', '--resolution', str(size[1]),
+                               '--batch_size', str(args.batch_size), '--temporal_overlap', '4',
+                               '--chunk_size', str(args.chunk_size), '--seed', '42',
+                               '--color_correction', 'lab', '--load_cap', str(len(timeline) - done), '--debug']
+                if args.vae_tile and not swift:
                     command += ['--vae_encode_tiled', '--vae_encode_tile_size', str(args.vae_tile),
                                 '--vae_decode_tiled', '--vae_decode_tile_size', str(args.vae_tile)]
                 env = dict(os.environ, MALLOC_TRIM_THRESHOLD_='0', PYTHONDONTWRITEBYTECODE='1',
@@ -310,7 +332,7 @@ def main():
                 save(queue_path, queue)
                 print(f'{model}: rendering frames {done}-{len(timeline) - 1}', flush=True)
                 with (job / 'inference.log').open('a') as log:
-                    proc = subprocess.Popen(['nice', '-n', '10', *command], cwd=repo,
+                    proc = subprocess.Popen(['nice', '-n', '10', *command], cwd=args.swiftvr_root if swift else repo,
                                             stdout=log, stderr=subprocess.STDOUT, env=env)
                     status['pid'] = proc.pid
                     save(queue_path, queue)

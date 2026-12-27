@@ -13,6 +13,10 @@ gpu_run=${GPU_RUN:-$HOME/git/private/nas-infra/services/resource-control/gpu-run
 # GPU_RUN_MODE: how gpu-run holds the host; default shared. A turn (the host for this job, the renderers stopped,
 # given back while the gate is shut or other jobs wait): GPU_RUN_MODE='--exclusive memory --gate CONSUMER'.
 read -ra mode <<<"${GPU_RUN_MODE:---shared}"
+# SWIFTVR_ROOT: mount SwiftVR's code + weights read-only, for '--models swiftvr' (swiftvr_run.py docstring).
+swiftvr=()
+[[ -n ${SWIFTVR_ROOT:-} ]] && swiftvr=(-v "$SWIFTVR_ROOT:$SWIFTVR_ROOT:ro")
+label=${RENDER_LABEL:-SeedVR2}  # names the model in the recorded job reason
 tag=$(date +%m%d-%H%M)
 failed=0
 for item in "$@"; do
@@ -24,10 +28,10 @@ for item in "$@"; do
   # --preemptible: low urgency, gives way to other GPU work and memory needs and resumes (seedvr2_full.py
   # continues at its first missing frame); --init so a stop reaches python (PID 1 ignores SIGTERM).
   if "$gpu_run" "${mode[@]}" --mem "$mem" --preemptible "$host" "seedvr2-$project-$tag" \
-      "SeedVR2 full render $project ${scale}x (music video for the 4K desktop)" -- \
+      "$label full render $project ${scale}x (music video for the 4K desktop)" -- \
       --init --gpus all --ipc=host --user "$(id -u):$(id -g)" -e HOME="$HOME" -e PYTHONDONTWRITEBYTECODE=1 \
       -e SEEDVR2_COMPACT_GIB="${SEEDVR2_COMPACT_GIB:-16}" \
-      -v "$HOME/seedvr2-bench:$HOME/seedvr2-bench" -v "$HOME/git/dotfiles-sr:$HOME/git/dotfiles-sr:ro" \
+      -v "$HOME/seedvr2-bench:$HOME/seedvr2-bench" -v "$HOME/git/dotfiles-sr:$HOME/git/dotfiles-sr:ro" "${swiftvr[@]}" \
       -v "$dir:$dir" seedvr2-runner:ngc2601 nice -n 10 python3 "$HOME/git/dotfiles-sr/mpv-sr/seedvr2_full.py" \
       "$dir" --python python3 --scale "$scale" $args; then
     mkdir -p "$dir/full"
