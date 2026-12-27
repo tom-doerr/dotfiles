@@ -46,9 +46,9 @@ def guard_memory():
     floor = MEM_FLOOR * meminfo('MemTotal')
     while True:
         if meminfo('MemAvailable') < floor:
-            print(f'[runner] MemAvailable below {MEM_FLOOR:.0%} of MemTotal: stopping before the host swaps',
-                  flush=True)
-            os._exit(1)
+            print(f'[runner] MemAvailable below {MEM_FLOOR:.0%} of MemTotal: stopping before the host swaps; '
+                  'the frames so far are kept, EX_TEMPFAIL = try again later', flush=True)
+            os._exit(os.EX_TEMPFAIL)
         time.sleep(0.5)
 
 

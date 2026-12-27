@@ -14,7 +14,8 @@ import time
 
 
 class NotStarted(Exception):
-    """The runner exited EX_TEMPFAIL before rendering (no CUDA context yet): try again later."""
+    """The runner exited EX_TEMPFAIL (no CUDA context yet, or SwiftVR's memory floor; frames so far are kept):
+    try again later."""
 
 
 def save(path, value):
@@ -349,7 +350,7 @@ def main():
                         save(queue_path, queue)
                         time.sleep(30)
                     if proc.returncode == os.EX_TEMPFAIL:
-                        raise NotStarted(f'Runner could not start; see {job / "inference.log"}')
+                        raise NotStarted(f'Runner stopped for now (EX_TEMPFAIL); see {job / "inference.log"}')
                     if proc.returncode:
                         raise RuntimeError(f'Inference exited {proc.returncode}; see {job / "inference.log"}')
                 if merge_segments(job, frame_dir, source.stem) != len(timeline):
