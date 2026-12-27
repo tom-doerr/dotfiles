@@ -22,7 +22,8 @@ import time
 
 from seedvr2_run import init_cuda_compacted
 
-# Measured on GB10 (2026-12-27): clip 16 and 24 crossed MEM_FLOOR in cuDNN's first-chunk autotuning, 8 fits.
+# Measured on GB10 (2026-12-27): clip 16 and 24 crossed MEM_FLOOR in the first chunk, 8 fits. That was with
+# cuDNN autotune on and whole-chunk decoding (both since changed), so a longer clip may fit now: not re-measured.
 DEFAULT_CLIP = 8
 # GPU memory is host memory on GB10: past this the host swaps instead of failing an allocation. The floor
 # gpuoom uses (MemAvailable <= 5 % of MemTotal); hand-set there too.

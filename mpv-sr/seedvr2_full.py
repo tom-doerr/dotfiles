@@ -246,7 +246,10 @@ def main():
         status = queue['models'][model]
         start = time.monotonic()
         try:
-            # A resume restarts SwiftVR's causal state: re-run one first chunk before the first missing frame.
+            # A resume restarts SwiftVR's causal state: re-run at least one first chunk (clip + 4 frames) before
+            # the first missing frame, from a multiple of clip_len, so the chunks after it hold the same frames as
+            # in an uninterrupted run (its boundaries: clip + 4 + k * clip). Resumed from 29 (unaligned), the frames
+            # after the resume matched an uninterrupted run at ~30 dB PSNR; the frames before it at ~52 dB.
             warmup = args.clip_len + 4
             if swift:
                 weights = args.swiftvr_root / 'checkpoints'
@@ -296,7 +299,8 @@ def main():
                     save(partial_spec, spec)
                 done = merge_segments(job, frame_dir, source.stem)
                 render_input, render_root, watch = source, frame_root, frame_dir
-                skip = min(done, warmup) if swift else 0  # cut starts this many frames early, outputs dropped
+                # the cut starts this many frames early, their outputs dropped
+                skip = done - max(0, done - warmup) // args.clip_len * args.clip_len if swift else 0
                 if done:
                     segment = job / 'segments' / str(done)
                     segment.mkdir(parents=True)
