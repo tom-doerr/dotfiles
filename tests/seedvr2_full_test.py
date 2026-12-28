@@ -63,6 +63,9 @@ class FullRenderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Expected 4 images'):
                 full.encode(source, frames[:-1], root / 'short.mkv', timeline, (160, 120), None)
             self.assertFalse((root / 'short.mkv').exists())
+            (root / 'again.partial.mkv').write_bytes(b'cut off by a stop')  # an interrupted encode
+            again = full.encode(source, frames, root / 'again.mkv', timeline, (160, 120), None)
+            self.assertTrue(again['full_decode_passed'])
 
     def test_master_keeps_more_than_8_bits_from_16_bit_pngs(self):
         import cv2

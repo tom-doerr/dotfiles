@@ -82,8 +82,11 @@ def encode(source, frames, output, timeline, size, log, codec=PLAYBACK_X264):
     manifest.write_text('\n'.join(lines) + '\n')
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(output.stem + '.partial.mkv')
+    # A stop while ffmpeg ran (a preemptible turn giving way, Dec 28) leaves .partial.mkv. Only a file that passed
+    # the checks below is renamed to the output, so it is no output: encode again from the start.
     if partial.exists():
-        raise FileExistsError(f'Preserved interrupted encode: {partial}')
+        print(f'removing interrupted encode {partial} ({partial.stat().st_size / 1e9:.1f} GB)', flush=True)
+        partial.unlink()
     # The source supplies the video clock and nominal frame rate. The blend
     # selects only generated pixels; matching per-frame PTS prevents repeats.
     pix_fmt, codec_args = codec
