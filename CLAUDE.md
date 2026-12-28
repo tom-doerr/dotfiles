@@ -1138,7 +1138,7 @@ and removes it again if shown frames fall behind; every decision is an OSD line,
 `vapoursynth-script.pc`, TensorRT 11 gotchas (no FP16 flag, absolute engine paths) and the numbers
 are in `~/claude-notes/mpv-live-superres.md`. `mpv-sr/` is a normal tracked dir (not under the
 gitignored `scripts/`).
-**Full-video renders = `seedvr2_full.py` (+ `seedvr2_queue.sh` through gpu-run); SwiftVR since Dec 27 2026 (user
+**Full-video renders = `seedvr2_full.py` (+ `seedvr2_queue.sh`: the gpu-run job renders only, `--no-encode`; the encode runs CPU-only in `sr-encode-*` during the next render, Dec 28 2026); SwiftVR since Dec 27 2026 (user
 prefers it to SeedVR2 7B): `--models swiftvr` runs `swiftvr_run.py`** (`OFFLINE.md` "SwiftVR instead of SeedVR2
 7B": fp32 decoder per latent frame, 16-bit PNGs, cuDNN autotune off, chunk-aligned resume, memory floor = exit 75 =
 gpu-run retries). **Its weights' research license forbids redistributing them: never copy them anywhere.** The
