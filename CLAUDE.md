@@ -1142,7 +1142,7 @@ gitignored `scripts/`).
 prefers it to SeedVR2 7B): `--models swiftvr` runs `swiftvr_run.py`** (`OFFLINE.md` "SwiftVR instead of SeedVR2
 7B": fp32 decoder per latent frame, 16-bit PNGs, cuDNN autotune off, chunk-aligned resume, memory floor = exit 75 =
 gpu-run retries). **Its weights' research license forbids redistributing them: never copy them anywhere.** The
-resume spec holds the runner's sha256, so a runner edit (a push to the render host's `dotfiles-sr` checkout counts)
+resume spec holds the runner's sha256, so a runner edit (a push to the render host's `dotfiles-sr` checkout counts; it is on branch `sr`, so push `HEAD:sr`)
 blocks resuming a half-rendered video (by design: delete
 its `work/seedvr-full/swiftvr` or keep the old runner). Tests: `tests/swiftvr_run_test.py`.
 
