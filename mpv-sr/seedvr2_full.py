@@ -54,8 +54,9 @@ HEVC_MASTER = ('yuv444p12le', ['-c:v', 'libx265', '-preset', 'medium', '-crf', '
 HEVC_PLAYBACK = ('yuv420p10le', ['-c:v', 'libx265', '-preset', 'medium', '-crf', '16', '-x265-params', 'log-level=warning'])
 
 
-def encode(source, frames, output, timeline, size, log, codec=PLAYBACK_X264):
-    """Publish only a fully decoded render with matching frame PTS and audio."""
+def encode(source, frames, output, timeline, size, log, codec=PLAYBACK_X264, check_frames=True):
+    """Publish only a fully decoded render with matching frame PTS and audio. check_frames=False skips reading
+    every PNG first (the caller just did that for another encode of the same frames)."""
     from PIL import Image
     if output.exists():
         raise FileExistsError(output)
@@ -65,7 +66,7 @@ def encode(source, frames, output, timeline, size, log, codec=PLAYBACK_X264):
         raise ValueError('Source timestamps must increase strictly')
     if any(t * 1000 != int(t * 1000) for t in timeline):
         raise ValueError('This Matroska renderer requires millisecond source timestamps')
-    for path in frames:
+    for path in frames if check_frames else ():
         with Image.open(path) as im:
             if im.size != size:
                 raise ValueError(f'Wrong dimensions in {path}: {im.size}')
@@ -101,7 +102,7 @@ def encode(source, frames, output, timeline, size, log, codec=PLAYBACK_X264):
                '-color_primaries', 'bt709', '-c:a', 'copy', '-avoid_negative_ts', 'disabled',
                str(partial)]
     subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
-    subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-threads', '2', '-i', str(partial),
+    subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(partial),
                     '-f', 'null', '-'], stdout=log, stderr=subprocess.STDOUT, check=True)
     result = probe(partial)
     if timestamps(result) != timeline:
@@ -208,6 +209,8 @@ def main():
                         help='16-bit PNG frames; outputs an HEVC 12-bit 4:4:4 .master.mkv and an HEVC 10-bit playback copy')
     parser.add_argument('--delete-frames', action='store_true',
                         help='delete the PNG frames once the output is validated and published')
+    parser.add_argument('--no-encode', action='store_true',
+                        help='stop once inference is complete (status rendered): the GPU job ends, a later run encodes')
     args = parser.parse_args()
     if (args.batch_size - 1) % 4:
         parser.error('--batch-size must be 4n+1')
@@ -363,11 +366,16 @@ def main():
             expected = [f'{source.stem}_{i:06d}.png' for i in range(len(timeline))]
             if [path.name for path in frames] != expected:
                 raise ValueError('PNG frame sequence is incomplete or out of order')
+            if args.no_encode:
+                status.update(status='rendered', saved_frames=len(frames))
+                save(queue_path, queue)
+                print(f'{model}: inference complete; the encode is left to a later run', flush=True)
+                continue
             status.update(status='encoding and validating', saved_frames=len(frames))
             save(queue_path, queue)
             print(f'{model}: inference complete; encoding and validating', flush=True)
             with (job / 'encoding.log').open('a') as log:
-                master = None
+                master, checked = None, False
                 if args.archive:
                     master_path = output.with_name(output.stem + '.master.mkv')
                     if master_path.exists():  # an earlier attempt published it; trust it only if it decodes
@@ -376,8 +384,9 @@ def main():
                         master = dict(output=str(master_path), output_sha256=sha256(master_path))
                     else:
                         master = encode(source, frames, master_path, timeline, size, log, HEVC_MASTER)
+                        checked = True  # every PNG was just read; the playback encode need not read them again
                 result = encode(source, frames, output, timeline, size, log,
-                                HEVC_PLAYBACK if args.archive else PLAYBACK_X264)
+                                HEVC_PLAYBACK if args.archive else PLAYBACK_X264, check_frames=not checked)
                 if master:
                     result['master'] = master
             result.update(spec=spec, tooling_commit=queue['tooling_commit'],
@@ -408,13 +417,15 @@ def main():
             status.update(status='failed', error=str(error))
             print(f'{model}: {error}', flush=True)
         save(queue_path, queue)
-    queue['status'] = 'completed' if all(s['status'] == 'completed' for s in queue['models'].values()) else 'failed'
+    done = {'completed', 'rendered'} if args.no_encode else {'completed'}
+    finished = 'rendered' if args.no_encode else 'completed'
+    queue['status'] = finished if all(s['status'] in done for s in queue['models'].values()) else 'failed'
     queue['finished_at'] = datetime.now().astimezone().isoformat()
     save(queue_path, queue)
     print(f'Queue {queue["status"]}', flush=True)
     if any(s['status'] == 'not_started' for s in queue['models'].values()):
         raise SystemExit(os.EX_TEMPFAIL)
-    raise SystemExit(0 if queue['status'] == 'completed' else 1)
+    raise SystemExit(0 if queue['status'] == finished else 1)
 
 
 if __name__ == '__main__':

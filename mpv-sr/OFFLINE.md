@@ -173,6 +173,12 @@ mounts `~/seedvr2-bench` (checkout + checkpoints), a checkout of this repo at
 updateInstead`) and the project directory. `seedvr2_queue.sh HOST MEM_GB
 'ARGS' PROJECT[:SCALE]...` runs one recorded gpu-run job per project and copies
 each verified output back.
+Since 2026-12-28 the GPU job only renders (`seedvr2_full.py --no-encode`); the
+encode needs no GPU and runs in its own container (`sr-encode-<project>-<tag>`,
+nice 19) while the next project renders, one encode at a time. Inside the GPU
+job it had cost ~2.5 h per video with the GPU idle (x265 master 0.6-1.4 fps).
+The PNGs are read once per video, and the full decode checks use every thread
+(2 threads: 8 fps on a 4K 12-bit 4:4:4 master; all: 22.6 fps).
 
 **A fragmented Spark fails the first CUDA allocation with "out of memory"**
 (no free order>=9 block for the context; spark-3 and spark-1 both did that
