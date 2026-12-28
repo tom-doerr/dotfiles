@@ -21,9 +21,18 @@ class SwiftVRRunTest(unittest.TestCase):
         frame = torch.zeros(3, 1, 2)
         frame[:, 0, 0] = torch.tensor([0.5, 0.25, 1.2])  # RGB; 1.2 is clipped
         out = runner.to_16bit_bgr(frame)
-        self.assertEqual(out.dtype.name, 'uint16')
-        self.assertTrue(out.flags['C_CONTIGUOUS'])  # cv2.imencode needs it after the channel flip
+        self.assertEqual(out.dtype, torch.uint16)
+        self.assertTrue(out.is_contiguous())  # cv2.imencode needs it after the channel flip
         self.assertEqual(out[0, 0].tolist(), [65535, 16384, 32768])  # BGR of round(x * 65535)
+
+    def test_every_16_bit_level_survives_on_each_device(self):
+        # The runner converts on the GPU (uint16 is a barebones dtype in torch): run this on the render host too.
+        import torch
+        levels = torch.arange(65536, dtype=torch.float32)
+        for device in ['cpu'] + ['cuda'] * torch.cuda.is_available():
+            frame = (levels / 65535).reshape(1, 1, 65536).expand(3, 1, 65536).to(device)
+            out = runner.to_16bit_bgr(frame).cpu().numpy()
+            self.assertEqual(out[0, :, 0].tolist(), list(range(65536)), device)
 
 
 if __name__ == '__main__':

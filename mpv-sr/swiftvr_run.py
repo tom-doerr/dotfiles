@@ -57,11 +57,12 @@ def padded_count(frames):
     return frames + (-(frames - 1)) % 4
 
 
-def to_16bit_bgr(frame_chw):
-    """[3, H, W] float in [0, 1] → [H, W, 3] uint16 BGR for cv2, rounded (not truncated)."""
-    import numpy as np
-    rgb = frame_chw.float().clamp(0, 1).permute(1, 2, 0).numpy()
-    return np.ascontiguousarray(np.round(rgb * 65535).astype(np.uint16)[:, :, ::-1])
+def to_16bit_bgr(video):
+    """[..., 3, H, W] float in [0, 1] → [..., H, W, 3] uint16 BGR for cv2, rounded (not truncated), on the
+    tensor's device: the runner calls it on the GPU."""
+    import torch
+    rgb = video.float().clamp(0, 1).mul_(65535).round_()
+    return rgb.flip(-3).movedim(-3, -1).to(torch.uint16, memory_format=torch.contiguous_format)
 
 
 def main():
@@ -129,9 +130,8 @@ def main():
     pool = ThreadPoolExecutor(PNG_THREADS)
     written = [0, 0]  # frames, bytes
 
-    def encode_png(frame_chw):
-        ok, data = cv2.imencode('.png', to_16bit_bgr(frame_chw[:, :keep_h, :keep_w]),
-                                [cv2.IMWRITE_PNG_COMPRESSION, PNG_LEVEL])
+    def encode_png(frame_hwc):
+        ok, data = cv2.imencode('.png', frame_hwc.numpy(), [cv2.IMWRITE_PNG_COMPRESSION, PNG_LEVEL])
         if not ok:
             raise OSError('PNG encode failed')
         return data
@@ -157,6 +157,15 @@ def main():
 
     runner.iter_video_clips_fixed_scheme = clips
     runner.append_chunk_to_png_dir = write_chunk
+    crop = runner.crop_spatial_padding_ntchw
+
+    def crop_to_16bit(video, pad_h=0, pad_w=0):
+        """SwiftVR crops its padding right before the copy to the host: crop ours and convert there too, so
+        the host gets 2 bytes a value and does no float math. On the host the conversion took ~0.4 GB of
+        fresh memory per frame, and with no free 2 MiB blocks every page went through direct reclaim
+        (2026-12-28: 13 s per frame instead of ~1.5, the GPU waiting for the PNG writers)."""
+        return to_16bit_bgr(crop(video, pad_h, pad_w)[..., :keep_h, :keep_w])
+    runner.crop_spatial_padding_ntchw = crop_to_16bit
     start = time.time()
     pipe = SwiftVRPipeline.from_pretrained(str(args.root / 'checkpoints')).to(
         'cuda', dtype='bfloat16', attention_backend='sdpa')
