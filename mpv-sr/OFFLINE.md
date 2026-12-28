@@ -202,6 +202,9 @@ in the job record.
 - **Output:** 16-bit PNGs rounded from the float output, with the decoder in fp32. The bf16 decoder's highlights
   hold only 64 distinct values (8-bit equivalent), while fp32 fills every 16-bit level. That costs ~2x per frame.
   At ~38 MB per 2160p frame, the runner stops before the disk fills (frames left x bytes per frame so far).
+  The rounding to 16-bit BGR runs on the GPU, at SwiftVR's crop right before the copy to the host
+  (2026-12-28). On the host it took ~0.4 GB of fresh memory per frame, and on a host short of free 2 MiB
+  blocks the four PNG threads spent 99 % of their time in direct reclaim: 13 s per frame instead of ~1.5.
 - **Padding:** the frame count is padded to 4n+1 with the last frame (otherwise SwiftVR drops up to 3 end
   frames). Height and width are padded with the edge to a multiple of 8, then cropped back (Britney has 1036
   rows).
@@ -223,8 +226,10 @@ in the job record.
 
 **The queue (2026-12-28):** unit `seedvr2-queue-swiftvr`, the same six projects and turns as the 7B queue
 below: `seedvr2_queue.sh <host> 40 '--models swiftvr --archive --delete-frames' <projects>` with
-`GPU_RUN_MODE='--exclusive memory --gate <the turn consumer>'`, `SWIFTVR_ROOT` and `RENDER_LABEL=SwiftVR`. At
-~1.5 s per frame the ~35,000 frames need ~15 h of turn time. The 7B queue was stopped with Rude Boy at 3,172 of
+`GPU_RUN_MODE='--exclusive memory --gate <the turn consumer>'`, `SWIFTVR_ROOT` and `RENDER_LABEL=SwiftVR`. Alone on
+the GPU it renders 1.07-1.19 s per frame (Dec 28), so the ~35,000 frames need ~11 h of turn time. A turn stops
+only idea-rank's renderers: while the twitter pipeline's Qwen model (`qwen-metric-api`, started and stopped by its
+own gate) shared the GPU it was ~4.4 s per frame. The 7B queue was stopped with Rude Boy at 3,172 of
 5,391 frames; they stay in `work/seedvr-full/7b` (49 GB), where a 7B run would resume.
 
 ### The six-video queue, 7B in turns (2026-12-24)
