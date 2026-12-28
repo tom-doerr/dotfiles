@@ -1138,6 +1138,13 @@ and removes it again if shown frames fall behind; every decision is an OSD line,
 `vapoursynth-script.pc`, TensorRT 11 gotchas (no FP16 flag, absolute engine paths) and the numbers
 are in `~/claude-notes/mpv-live-superres.md`. `mpv-sr/` is a normal tracked dir (not under the
 gitignored `scripts/`).
+**Full-video renders = `seedvr2_full.py` (+ `seedvr2_queue.sh` through gpu-run); SwiftVR since Dec 27 2026 (user
+prefers it to SeedVR2 7B): `--models swiftvr` runs `swiftvr_run.py`** (`OFFLINE.md` "SwiftVR instead of SeedVR2
+7B": fp32 decoder per latent frame, 16-bit PNGs, cuDNN autotune off, chunk-aligned resume, memory floor = exit 75 =
+gpu-run retries). **Its weights' research license forbids redistributing them: never copy them anywhere.** The
+resume spec holds the runner's sha256, so a runner edit (a push to the render host's `dotfiles-sr` checkout counts)
+blocks resuming a half-rendered video (by design: delete
+its `work/seedvr-full/swiftvr` or keep the old runner). Tests: `tests/swiftvr_run_test.py`.
 
 ## hyprmeta wiring in this repo (Sep 23-24 2026)
 

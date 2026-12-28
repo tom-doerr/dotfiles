@@ -189,6 +189,44 @@ six videos (~35,000 frames) would take ~27 days; the user is judging the probe
 clip before deciding. If it goes ahead, declare `--mem` from the 47 GB peak (the
 probe declared 24) or lower the batch size.
 
+### SwiftVR instead of SeedVR2 7B (2026-12-27)
+
+User, after the first 39 s of Rude Boy side by side: "i do actually prefer swiftvr". SwiftVR
+(github.com/H-oliday/SwiftVR: a one-step Wan2.2-TI2V-5B DiT and its ReAE autoencoder) renders 1080p to 2160p at
+~1.2-1.5 s per frame on a quiet GB10, against 46.5 s for 7B in turns. It is less faithful to the source (which
+is YouTube-compressed) and has much more fine detail. `swiftvr_run.py` gives it `seedvr2_run.py`'s contract, so
+`seedvr2_full.py --models swiftvr` queues, resumes, encodes (12-bit 4:4:4 master and playback copy) and
+validates it like SeedVR2. `seedvr2_queue.sh` mounts `SWIFTVR_ROOT` read-only (the code; the weights, under
+their research license, never copied elsewhere; a decord stand-in; imageio), and `RENDER_LABEL` names the model
+in the job record.
+- **Output:** 16-bit PNGs rounded from the float output, with the decoder in fp32. The bf16 decoder's highlights
+  hold only 64 distinct values (8-bit equivalent), while fp32 fills every 16-bit level. That costs ~2x per frame.
+  At ~38 MB per 2160p frame, the runner stops before the disk fills (frames left x bytes per frame so far).
+- **Padding:** the frame count is padded to 4n+1 with the last frame (otherwise SwiftVR drops up to 3 end
+  frames). Height and width are padded with the edge to a multiple of 8, then cropped back (Britney has 1036
+  rows).
+- **Memory:** the decoder runs one latent frame per call. That is exact, because it is per-frame 2D blocks plus
+  MemBlocks that carry the previous frame. Peak 26 GiB instead of 49 GiB: the whole 12-frame first chunk at
+  3840x2080 in fp32 had tripped the memory floor next to other tenants' CPU jobs.
+  Host memory falls by 37-39 GiB while it runs (the process and the allocator's cache on top of the
+  tensors), so the queue declares `--mem 40`.
+- **cuDNN autotune is off** (`--cudnn-autotune` restores it). With it, every new chunk shape was timed again:
+  ~570 s per process start in fp32, and no steady-state gain was measured.
+- **Resume:** the restart is a multiple of `--clip-len` that leaves 12-19 warm-up frames, whose outputs are
+  dropped. The chunks after it then hold the same frames as in an uninterrupted run. Restarting just 12 frames
+  early gave a different rendering: ~30 dB PSNR against the uninterrupted frames.
+  A kill-and-resume test (90 Britney frames, killed after 41) confirmed the aligned restart: every resumed
+  frame matched an uninterrupted run at 52.7-56.1 dB, like the frames before the kill (51.8-54.9 dB; the rest
+  is the reference run's other cuDNN kernels, chosen with autotune on).
+- **The memory floor** (5 % MemAvailable, gpuoom's convention) exits 75. gpu-run retries after `RETRY_S`, and
+  the render resumes.
+
+**The queue (2026-12-28):** unit `seedvr2-queue-swiftvr`, the same six projects and turns as the 7B queue
+below: `seedvr2_queue.sh <host> 40 '--models swiftvr --archive --delete-frames' <projects>` with
+`GPU_RUN_MODE='--exclusive memory --gate <the turn consumer>'`, `SWIFTVR_ROOT` and `RENDER_LABEL=SwiftVR`. At
+~1.5 s per frame the ~35,000 frames need ~15 h of turn time. The 7B queue was stopped with Rude Boy at 3,172 of
+5,391 frames; they stay in `work/seedvr-full/7b` (49 GB), where a 7B run would resume.
+
 ### The six-video queue, 7B in turns (2026-12-24)
 
 The 3B queue below died on Dec 22 (CUDA context OOM at a restart; that now exits 75 = retry). User, Dec 24: switch to
