@@ -30,8 +30,10 @@ def sha256(path):
 
 
 def probe(path):
+    # -show_frames decodes every frame, and ffprobe (unlike ffmpeg) decodes on one thread unless told: a 4K master
+    # took ~16 min that way, 4.7x less with every thread (Dec 29 2026, same timestamps).
     return json.loads(subprocess.check_output([
-        'ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_streams',
+        'ffprobe', '-v', 'error', '-threads', '0', '-select_streams', 'v:0', '-show_streams',
         '-show_frames', '-show_entries',
         'stream=width,height:frame=best_effort_timestamp_time', '-of', 'json', str(path)]))
 
