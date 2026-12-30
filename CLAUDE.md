@@ -218,6 +218,24 @@ Add local semantic search alongside existing ripgrep/fzf flows using a persisten
   **Untested on screen as of writing; unverified: whether libplacebo runs MAIN hooks before or after
   mpv's crop (fill > 0 crops the sides; if the lines break only with fill, that is why).**
 
+### Auto-lock: hypridle + `hypr/idle-lock` (Dec 30 2026, user)
+- **Why:** from Dec 25 to Dec 30 nothing auto-locked. hypridle logged `Ignoring from onIdled(), inhibit locks: 1` at
+  every 20-min timeout: the main Chromium had taken a D-Bus "Video Wake Lock" (org.freedesktop.ScreenSaver Inhibit)
+  and never released it, though nothing audible played (no running PipeWire stream, MPRIS "Stopped"; likely a muted
+  video in a front tab: Chromium on Wayland cannot see that its window is on a hidden workspace). hypridle counts such
+  locks blindly; it does drop a lock when its D-Bus owner exits, but this Chromium was alive.
+- **Now (user's pick of three):** `ignore_dbus_inhibit = true` (hypridle then does not even own the ScreenSaver name)
+  and the 20-min listener runs `systemd-run --user --unit idle-lock … hypr/idle-lock 1200`: lock at once unless an
+  MPRIS player reports Playing or a PipeWire `Stream/Output/Audio` node is `running` (a paused mpv's goes `idle`); while
+  something plays it polls every 30 s (`POLL_S`, hand-set, replace with pw-dump --monitor/playerctl --follow) and locks
+  once 1200 s passed without playback (as hypridle did after an UnInhibit). `on-resume` stops the unit, so input wins.
+  The timeout is ONE hyprlang variable `$LOCK_AFTER_S` (verified expanded in hypridle's "Registered timeout rule").
+- **mpv is unaffected:** default `stop-screensaver=yes` = a Wayland idle inhibitor only while PLAYING (released on
+  pause; no override in `~/.config/mpv`), honoured by Hyprland only for a visible window. A per-listener
+  `ignore_inhibit = true` would have ignored that too (hypridle then uses the input-only idle notification).
+- Debug: `journalctl --user -u hypridle` (Idled/Resumed), `journalctl --user -u idle-lock` (why it waited).
+  Tests: `tests/idle_lock_test.py`. Not yet seen live end to end (needs 20 min away; first check that log).
+
 ### Keyboard
 - ZSA Voyager (compact split, no arrow keys)
 - Colemak DH layout

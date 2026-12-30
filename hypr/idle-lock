@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""hypridle's lock listener: lock the session after IDLE_S of input idle unless media is really playing.
+
+hypridle.conf sets ignore_dbus_inhibit, because hypridle counts D-Bus screensaver locks blindly: Chromium kept a
+"Video Wake Lock" for a muted video in a forgotten tab from Dec 25 to Dec 30 2026, and nothing locked. Here
+"playing" is what one would notice stopping: an MPRIS player reports Playing, or a PipeWire output stream runs.
+mpv keeps its own lock through Wayland's idle-inhibit, which hypridle still honours.
+
+Like hypridle's own inhibit handling, after playback stops the session locks only once IDLE_S pass without it:
+whoever watched a video to its end may still sit there. hypridle's on-resume stops this unit, so input wins.
+Usage (hypridle on-timeout): systemd-run --user --unit idle-lock --collect idle-lock IDLE_S
+"""
+import json
+import subprocess
+import sys
+import time
+
+# Hand-set: how late the lock may come after the quiet period ends. Polling stands in for subscribing to
+# PipeWire and MPRIS events (pw-dump --monitor, playerctl --follow), which would remove it. Replace.
+POLL_S = 30
+
+
+def mpris_playing(status_out):
+    """Players reporting Playing, from `playerctl -a -f '{{playerInstance}} {{status}}' status`."""
+    return [line.split()[0] for line in status_out.splitlines() if line.split()[1:] == ['Playing']]
+
+
+def running_streams(pw_dump):
+    """application.name of each PipeWire audio output stream in state running (a paused player's goes idle)."""
+    return [o['info']['props'].get('application.name') for o in pw_dump
+            if o.get('type') == 'PipeWire:Interface:Node' and (o.get('info') or {}).get('state') == 'running'
+            and o['info'].get('props', {}).get('media.class', '').startswith('Stream/Output/Audio')]
+
+
+def playing_now():
+    r = subprocess.run(['playerctl', '-a', '-f', '{{playerInstance}} {{status}}', 'status'],
+                       capture_output=True, text=True)
+    if r.returncode and r.stderr.strip() != 'No players found':
+        r.check_returncode()
+    return mpris_playing(r.stdout) + running_streams(json.loads(subprocess.check_output(['pw-dump'])))
+
+
+def main():
+    idle_s = int(sys.argv[1])
+    quiet_since = time.monotonic() - idle_s  # hypridle calls this after idle_s without input
+    while True:
+        playing = playing_now()
+        if playing:
+            if quiet_since is not None:
+                print('not locking, playing:', ', '.join(map(str, playing)), flush=True)
+            quiet_since = None
+        elif quiet_since is None:
+            print(f'playback stopped, locking in {idle_s} s', flush=True)
+            quiet_since = time.monotonic()
+        elif time.monotonic() - quiet_since >= idle_s:
+            break
+        time.sleep(POLL_S)
+    subprocess.run(['loginctl', 'lock-session'], check=True)
+
+
+if __name__ == '__main__':
+    main()
