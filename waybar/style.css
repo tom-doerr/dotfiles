@@ -164,12 +164,13 @@ window#waybar.meta {
 }
 
 /* Memory rows, one below each device row (memrow.py): what holds how much resident RAM and GPU memory,
-   biggest first. vLLM row below spark-2's memory row (vllm.py). Same padding as the device rows so the
-   columns line up. Failure text is already red markup; bold makes a dead row stand out. */
-#custom-spark1mem, #custom-spark2mem, #custom-spark3mem, #custom-nasmem, #custom-vllm {
+   biggest first. vLLM row (vllm.py) and the row of the direct cables (links.py) below them. Same padding as the
+   device rows so the columns line up. Failure text is already red markup; bold makes a dead row stand out. */
+#custom-spark1mem, #custom-spark2mem, #custom-spark3mem, #custom-nasmem, #custom-vllm,
+#custom-links {
     padding: 0 8px;
 }
 #custom-spark1mem.critical, #custom-spark2mem.critical, #custom-spark3mem.critical, #custom-nasmem.critical,
-#custom-vllm.critical {
+#custom-vllm.critical, #custom-links.critical {
     font-weight: bold;
 }
